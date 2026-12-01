@@ -1,4 +1,4 @@
-"""candidates.csv rows and the 09:19:30 move band (1-2%, biggest move first)."""
+"""candidates.csv rows and the 09:19:30 move band (0.3-2% since 2 Dec; ranking in test_open_standby.py)."""
 import csv
 import sys
 import tempfile
@@ -76,6 +76,7 @@ def make(quotes, ranges, busy=()):
     b.universe = {s: {"future": s, "lot": 100, "tick": 0.05, "fut_tick": 0.05, "underlying": s} for s in ranges}
     b.tg = type("T", (), {"send": lambda *a: None, "messages": lambda *a: []})()
     b.last_poll, b.last_seen, b.arms = 0.0, {}, {}
+    b.lot_margins, b.standby = {}, {}
     return b
 
 
@@ -83,8 +84,11 @@ def rng(lo, hi):
     return {"low": lo, "high": hi, "wick_low": lo - 1, "wick_high": hi + 1, "pct": (hi - lo) / lo, "from": "", "to": ""}
 
 
-def q(o, h, l, lp):
-    return {"lp": lp, "open_price": o, "high_price": h, "low_price": l}
+def q(o, h, l, lp, vol=None):
+    out = {"lp": lp, "open_price": o, "high_price": h, "low_price": l}
+    if vol is not None:
+        out["volume"] = vol
+    return out
 
 
 class Base(unittest.TestCase):
@@ -107,37 +111,44 @@ class Base(unittest.TestCase):
 
 
 class OpenCheck(Base):
-    def test_band_and_biggest_move_first(self):
+    def test_band_and_ranking(self):
         ranges = {"A": rng(98, 100), "B": rng(98, 100), "C": rng(98, 100), "D": rng(101, 103), "E": rng(98, 100),
                   "F": rng(98, 100), "G": rng(98, 100)}
-        quotes = {"A": q(100, 101.6, 99.9, 101.5),     # long, +1.5% -> ranked lower (C moved more)
-                  "B": q(100, 102.6, 99.9, 102.5),     # long, +2.5% -> outside move band
-                  "C": q(100, 101.9, 99.8, 101.8),     # long, +1.8% -> taken
-                  "D": q(100, 100.1, 98.7, 98.8),      # short, -1.2% -> taken (own book)
-                  "E": q(99, 99.5, 98.5, 99.2),        # inside the range -> no row
-                  "F": q(101, 101.2, 100.2, 100.5),    # above the range but red 5m -> no setup, no row
-                  "G": q(100, 100.6, 99.9, 100.5)}     # long, +0.5% -> outside move band
+        quotes = {"A": q(100, 101.6, 99.9, 101.5, 1000),   # long, +1.5%, least liquid -> rank 3, standby
+                  "B": q(100, 102.6, 99.9, 102.5, 9000),   # long, +2.5% -> outside move band
+                  "C": q(100, 101.9, 99.8, 101.8, 3000),   # long, +1.8%, more liquid, stop 2.01% -> rank 2, standby
+                  "D": q(100, 100.1, 98.7, 98.8, 500),     # short, -1.2% -> taken (own book)
+                  "E": q(99, 99.5, 98.5, 99.2),            # inside the range -> no row
+                  "F": q(101, 101.2, 100.2, 100.5),        # above the range but red 5m -> no setup, no row
+                  "G": q(100, 100.6, 99.9, 100.5, 2000)}   # long, +0.5% (in the 0.3% band), more liquid, stop 0.65% -> taken
         b = make(quotes, ranges)
         b.check_open_breakouts(NOW)
         r = self.rows()
         self.assertEqual(set(r), {"A", "B", "C", "D", "G"})
-        self.assertEqual(b.trader.opened, [("1H BREAKOUT", "C"), ("1H BREAKDOWN", "D")])
-        self.assertEqual((r["C"]["taken"], r["C"]["rank"], r["C"]["reason"]), ("yes", "1", ""))
-        self.assertEqual((r["A"]["taken"], r["A"]["rank"], r["A"]["reason"]), ("no", "2", "ranked lower"))
-        self.assertEqual((r["B"]["reason"], r["G"]["reason"]), ("outside move band", "outside move band"))
+        self.assertEqual(b.trader.opened, [("1H BREAKOUT", "G"), ("1H BREAKDOWN", "D")])
+        self.assertEqual((r["G"]["taken"], r["G"]["rank"], r["G"]["reason"], r["G"]["liq_half"]), ("yes", "1", "", "more"))
+        self.assertEqual((r["C"]["taken"], r["C"]["rank"], r["C"]["reason"], r["C"]["liq_half"], r["C"]["standby"]),
+                         ("no", "2", "ranked lower", "more", "listed"))
+        self.assertEqual((r["A"]["rank"], r["A"]["liq_half"], r["A"]["standby"]), ("3", "less", "listed"))
+        self.assertEqual(r["B"]["reason"], "outside move band")
         self.assertEqual(r["D"]["side"], "SHORT")
+        self.assertEqual([c["sym"] for c in b.standby["1H BREAKOUT"]], ["C", "A"])
+        self.assertNotIn("1H BREAKDOWN", b.standby)
         self.assertEqual(float(r["C"]["move_pct"]), 1.8)
         self.assertEqual(float(r["C"]["gap_pct"]), 0.0)            # opened at the range high
         self.assertEqual(float(r["C"]["beyond_pct"]), 1.8)
         self.assertEqual(r["C"]["candle_colour"], "green")
         self.assertEqual(float(r["C"]["stop_candle"]), 99.75)     # 5m low 99.8 - 1 tick
-        self.assertEqual(float(r["C"]["stop_used"]), 99.75)       # 2.0% away, inside the 10% cap
-        self.assertEqual(r["C"]["size"], "5")
+        self.assertEqual(float(r["C"]["turnover"]), 305400)        # 3000 x 101.8
+        self.assertAlmostEqual(float(r["C"]["range_pct"]), 2.041, places=3)
+        self.assertEqual(float(r["G"]["stop_candle"]), 99.85)
+        self.assertEqual((float(r["G"]["stop_used"]), r["G"]["stop_basis"]), (99.85, "candle"))
+        self.assertEqual(r["G"]["size"], "5")
         self.assertAlmostEqual(float(r["D"]["move_pct"]), 1.2)
         self.assertAlmostEqual(float(r["D"]["gap_pct"]), 0.99, places=3)    # range low 101 -> open 100
         # one quote call for the whole check; candle calls only inside try_enter (trend-day check) for the entries
         self.assertEqual([c for c in b.client.calls if c[0] in ("quotes", "history")],
-                         [("quotes", 7), ("history", "C"), ("history", "D")])
+                         [("quotes", 7), ("history", "G"), ("history", "D")])
 
     def test_quote_without_ohlc_falls_back_to_the_5m_candle(self):
         b = make({"A": {"lp": 101.5}}, {"A": rng(98, 100)})
@@ -155,9 +166,10 @@ class OpenCheck(Base):
         self.assertEqual(self.rows()["A"]["taken"], "yes")
 
     def test_band_limits(self):
-        self.assertTrue(strategy.in_move_band(0.01) and strategy.in_move_band(0.02))
-        self.assertFalse(strategy.in_move_band(0.0099) or strategy.in_move_band(0.0201) or strategy.in_move_band(None))
-        self.assertEqual((config.OPEN_BO_MIN_MOVE_PCT, config.OPEN_BO_MAX_MOVE_PCT), (0.01, 0.02))
+        self.assertTrue(strategy.in_move_band(0.003) and strategy.in_move_band(0.0031) and strategy.in_move_band(0.02))
+        self.assertFalse(strategy.in_move_band(0.0025) or strategy.in_move_band(0.0201) or strategy.in_move_band(0.023)
+                         or strategy.in_move_band(None))
+        self.assertEqual((config.OPEN_BO_MIN_MOVE_PCT, config.OPEN_BO_MAX_MOVE_PCT), (0.003, 0.02))
 
 
 class Minute12(Base):

@@ -31,7 +31,9 @@ CAND_COLS = ["time", "bot", "book", "symbol", "side", "check", "taken", "reason"
              "div_open", "entry_check", "level", "distance_pct", "stop_candle", "stop_used", "stop_pct", "size",
              # execution (25 Nov 2026); qty_* in shares (fyers) / coins (binance), size = lots / coins traded
              "depth5_qty", "liq_cap_qty", "liq_capped", "entry_ref", "entry_cap", "entry_avg", "entry_slip_pct",
-             "entry_slip_money", "entry_children", "qty_intended", "qty_filled"]
+             "entry_slip_money", "entry_children", "qty_intended", "qty_filled",
+             # 09:19:30 ranking, standby list and stop basis (2 Dec 2026, fyers only); turnover in INR
+             "liq_half", "turnover", "range_pct", "margin_est", "standby", "stop_basis"]
 LIVE_PRICES = config.DATA_DIR / "live_prices.json"   # read-only feed for the website (mintoro-api): open positions only
 LIVE_PRICES_EVERY_S = 3
 FILLED, CANCELLED, REJECTED = 2, 1, 5
@@ -77,9 +79,36 @@ def log_signal(ts, symbol, kind, detail, action):
         w.writerow([ts.strftime("%Y-%m-%d %H:%M:%S"), symbol, kind, detail, action])
 
 
+_cand_header_ok = None   # the CANDIDATES_CSV path whose header has been checked in this process
+
+
+def _upgrade_cand_header():
+    """An existing candidates.csv with an older header (fewer columns) is rewritten once with CAND_COLS (old rows
+    keep their values, the new columns stay blank): temp file + os.replace, so it is never half-written."""
+    global _cand_header_ok
+    if _cand_header_ok == CANDIDATES_CSV:
+        return
+    if CANDIDATES_CSV.exists():
+        with CANDIDATES_CSV.open(newline="") as f:
+            r = csv.DictReader(f)
+            if r.fieldnames and r.fieldnames != CAND_COLS:
+                rows = list(r)
+                tmp = CANDIDATES_CSV.with_name(CANDIDATES_CSV.name + ".tmp")
+                with tmp.open("w", newline="") as g:
+                    w = csv.DictWriter(g, fieldnames=CAND_COLS, extrasaction="ignore")
+                    w.writeheader()
+                    w.writerows(rows)
+                    g.flush()
+                    os.fsync(g.fileno())
+                os.replace(tmp, CANDIDATES_CSV)
+                log.info("candidates.csv: header upgraded to %d columns (%d rows kept)", len(CAND_COLS), len(rows))
+    _cand_header_ok = CANDIDATES_CSV
+
+
 def log_candidate(row):
     """One row in candidates.csv. Never raises: a logging problem must not affect trading."""
     try:
+        _upgrade_cand_header()
         new = not CANDIDATES_CSV.exists()
         with CANDIDATES_CSV.open("a", newline="") as f:
             w = csv.DictWriter(f, fieldnames=CAND_COLS, extrasaction="ignore")
