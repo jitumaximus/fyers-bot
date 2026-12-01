@@ -1,7 +1,9 @@
 """Main loop. SIGNAL_SOURCE=FUTURES (default): scans the futures (stocks + indices) and every signal, stop, target and
 order-book check uses the future's own price. SIGNAL_SOURCE=SPOT: scans stock spot prices, trades their futures.
 Squares off at 15:15."""
+import json
 import logging
+import os
 import time
 import traceback
 from datetime import datetime, time as dtime, timedelta
@@ -47,6 +49,13 @@ class FyersLiveVenue:
 OPEN_CANDLE_END = dtime(9, 20)   # end of the first 5m candle (the OPEN 5m check must run before it)
 
 
+def margins_file():
+    return config.DATA_DIR / "lot_margins.json"   # prefetched 1-lot margins (not a secret: margins and prices)
+
+
+MARGIN_PREFETCH_BY = dtime(9, 19, 15)   # a morning prefetch must stop by then (the 09:19:30 check comes first)
+
+
 def floor_to(dt, minutes):
     return dt.replace(minute=dt.minute - dt.minute % minutes, second=0, microsecond=0)
 
@@ -63,6 +72,9 @@ class Bot:
         self.ranges = {}               # symbol -> {"high", "low", "pct", ...}  (1H consolidation)
         self.last_bo = None            # 15m candle already checked for breakouts
         self.open_bo_day = None        # day the 09:19:30 OPEN 5m breakout check ran (or was missed)
+        self.standby = {}              # book -> ranked 09:19:30 candidates waiting for the book to be free (to 09:45)
+        self.lot_margins = self.load_margins()   # future -> {"margin", "price", "at"} (1 lot, for the ranking)
+        self.margin_evening_day = self.margin_morning_day = None   # days the 1-lot margin prefetch ran
         self.next_arm_refresh = None   # None = refresh as soon as possible
         self.last_seen = {}            # (symbol, side) -> trigger candle already evaluated
         self.last5 = self.last15 = None
@@ -303,19 +315,23 @@ class Bot:
             book = "1H BREAKOUT" if sig and sig["side"] == "LONG" else "1H BREAKDOWN"
             if sig and self.trader.can_enter(book):
                 rank[book] += 1
-                res = self.try_enter(now, sym, sig, book, sig["detail"])
+                res = self.try_enter(now, sym, sig, book, sig["detail"] + f" | rank {rank[book]} (strongest break first)")
                 self.candidate(now, book, sym, sig["side"], check, rank[book], res,
                                **self.bo_nums(sig["side"], rng, ltp, sig, self.universe[sym]["tick"], candle_open=c_open,
-                                              candle_colour="green" if sig["side"] == "LONG" else "red"))
+                                              candle_colour="green" if sig["side"] == "LONG" else "red",
+                                              range_pct=self.pct(rng["pct"])))
                 if res.get("taken"):
                     taken[book] = sym
 
     def check_open_breakouts(self, now):
         """Once a day at 09:19:30 (config.BREAKOUT_OPEN_CHECK): 1H ranges (yesterday's last 3 closed 1H candles) broken
         at the open, with the first 5m candle green (breakout) / red (breakdown) so far. Ignores ENTRY_START.
-        One quote call gives every symbol's LTP and today's open / high / low, which at 09:19:30 are the first 5m
-        candle's (a symbol whose quote lacks them falls back to its 5m candle). Only breaks whose first 5m move
-        (LTP vs the 09:15 open) is within OPEN_BO_MIN/MAX_MOVE_PCT qualify; biggest move first."""
+        One quote call gives every symbol's LTP, today's open / high / low (at 09:19:30 the first 5m candle's) and
+        volume (a symbol whose quote lacks the OHLC falls back to its 5m candle). Only breaks whose first 5m move
+        (LTP vs the 09:15 open) is within OPEN_BO_MIN/MAX_MOVE_PCT qualify. Per book: margin skip (prefetched 1-lot
+        margin), then strategy.rank_open (liquidity half, tightest range, tightest stop); the top one is entered, the
+        untried ones go on the standby list (self.standby, see check_standby)."""
+        self.standby = {}
         if not self.ranges:
             log.info("OPEN 5m check: no 1H ranges")
             return
@@ -340,14 +356,18 @@ class Bot:
             sig = strategy.open_breakout_trigger(rng, o, h, l, ltp)
             if not sig:
                 continue                     # 5m candle not green / red in the break direction: no setup
-            side = sig["side"]
+            side, tick = sig["side"], self.universe[sym]["tick"]
             move = strategy.open_move(side, o, ltp)
-            cands.append({"sym": sym, "sig": sig, "side": side, "move": move,
+            vol = float(v.get("volume") or 0)
+            stop_pct = strategy.planned_stop_pct(side, ltp, sig["stop_ref"], tick, config.OPEN_BO_MIN_STOP_PCT)
+            cands.append({"sym": sym, "sig": sig, "side": side, "move": move, "rng": rng, "ltp": ltp, "open": o,
+                          "turnover": vol * ltp if vol else None, "range_pct": rng["pct"], "stop_pct": stop_pct,
                           "book": "1H BREAKOUT" if side == "LONG" else "1H BREAKDOWN",
-                          "nums": self.bo_nums(side, rng, ltp, sig, self.universe[sym]["tick"], candle_open=o,
+                          "nums": self.bo_nums(side, rng, ltp, sig, tick, candle_open=o,
                                                candle_colour="green" if side == "LONG" else "red",
-                                               move_pct=self.pct(move), gap_pct=self.pct(strategy.range_gap(side, rng, o)))})
-        band = sorted((c for c in cands if strategy.in_move_band(c["move"])), key=lambda c: c["move"], reverse=True)
+                                               move_pct=self.pct(move), gap_pct=self.pct(strategy.range_gap(side, rng, o)),
+                                               range_pct=self.pct(rng["pct"]), turnover=round(vol * ltp) if vol else None)})
+        band = [c for c in cands if strategy.in_move_band(c["move"])]
         log.info("OPEN 5m check: %d of %d 1H ranges broken at the open, %d with the 5m candle in the break direction, "
                  "%d with a first 5m move of %.1f-%.1f%%", broken, len(self.ranges), len(cands), len(band),
                  config.OPEN_BO_MIN_MOVE_PCT * 100, config.OPEN_BO_MAX_MOVE_PCT * 100)
@@ -357,25 +377,166 @@ class Bot:
                            f"skipped: first 5m move {c['move'] * 100:.2f}% outside "
                            f"{config.OPEN_BO_MIN_MOVE_PCT * 100:g}-{config.OPEN_BO_MAX_MOVE_PCT * 100:g}%")
                 self.candidate(now, c["book"], c["sym"], c["side"], check, None, reason="outside move band", **c["nums"])
-        taken, rank, late = {}, {"1H BREAKOUT": 0, "1H BREAKDOWN": 0}, False
-        for c in band:
-            self.tick()
-            book, sym = c["book"], c["sym"]
-            rank[book] += 1
-            if taken.get(book) or not self.trader.can_enter(book):
-                self.candidate(now, book, sym, c["side"], check, rank[book],
-                               reason="ranked lower" if taken.get(book) else "book busy", **c["nums"])
+        late = False
+        for book in ("1H BREAKOUT", "1H BREAKDOWN"):
+            ranked = []
+            for c in (c for c in band if c["book"] == book):
+                est = self.margin_estimate(c["sym"], c["ltp"])
+                c["nums"]["margin_est"] = round(est) if est else None
+                if est and est > self.trader.balance(book):
+                    reason = f"1 lot needs ₹{est:,.0f} > balance"
+                    log_signal(now, c["sym"], "OPEN 5m", c["sig"]["detail"], f"skipped: {reason} (estimate)")
+                    self.candidate(now, book, c["sym"], c["side"], check, None, reason=reason, **c["nums"])
+                else:
+                    ranked.append(c)
+            ranked = strategy.rank_open(ranked)
+            for c in ranked:
+                c["n"] = len(ranked)
+            if ranked:
+                log.info("OPEN 5m %s ranking: %s", book, ", ".join(
+                    f"{c['rank']}. {c['sym'].replace('NSE:', '')} ({c['liq_half']}, range {c['range_pct'] * 100:.2f}%, "
+                    f"stop {c['stop_pct'] * 100:.2f}%)" for c in ranked))
+            taken, standby = False, []
+            for c in ranked:
+                self.tick()
+                sym, n = c["sym"], len(ranked)
+                c["nums"].update(liq_half=c["liq_half"])
+                if taken or not self.trader.can_enter(book):
+                    standby.append(c)
+                    self.candidate(now, book, sym, c["side"], check, c["rank"], standby="listed",
+                                   reason="ranked lower" if taken else "book busy", **c["nums"])
+                    continue
+                if late or now_ist().time() >= OPEN_CANDLE_END:
+                    if not late:
+                        log_signal(now_ist(), sym, "OPEN 5m", "check ran past 09:20", "stopped: first 5m candle closed")
+                    late = True
+                    standby.append(c)
+                    self.candidate(now, book, sym, c["side"], check, c["rank"], standby="listed",
+                                   reason="check ran past 09:20", **c["nums"])
+                    continue
+                res = self.try_enter(now_ist(), sym, c["sig"], book, c["sig"]["detail"] + f"; first 5m move "
+                                     f"{c['move'] * 100:.2f}% | {self.rank_text(c, n)}")
+                self.candidate(now, book, sym, c["side"], check, c["rank"], res, **c["nums"])
+                taken = bool(res.get("taken"))
+            if standby:
+                self.standby[book] = standby
+                log.info("OPEN 5m %s standby until %s: %s", book, config.OPEN_BO_STANDBY_UNTIL.strftime("%H:%M"),
+                         ", ".join(c["sym"].replace("NSE:", "") for c in standby))
+
+    @staticmethod
+    def rank_text(c, n):
+        return (f"rank {c['rank']}/{n} ({c['liq_half']} liquid half) | 1H range {c['range_pct'] * 100:.2f}% | "
+                f"planned stop {c['stop_pct'] * 100:.2f}%")
+
+    def check_standby(self, now):
+        """09:19:30-OPEN_BO_STANDBY_UNTIL: a book with a standby list that is free again (any exit) takes the next
+        candidate in rank order that still passes strategy.standby_check and fits 1 lot of margin; the others are
+        dropped (STANDBY_DROP + candidates.csv row). At OPEN_BO_STANDBY_UNTIL the lists are cleared."""
+        if not self.standby:
+            return
+        if now.time() >= config.OPEN_BO_STANDBY_UNTIL:
+            left = sum(len(v) for v in self.standby.values())
+            log.info("OPEN 5m standby: list cleared at %s (%d left)", config.OPEN_BO_STANDBY_UNTIL.strftime("%H:%M"), left)
+            self.standby = {}
+            return
+        check = "OPEN 5m STANDBY"
+        for book in list(self.standby):
+            if not self.standby.get(book) or not self.trader.can_enter(book):
                 continue
-            if late or now_ist().time() >= OPEN_CANDLE_END:
-                if not late:
-                    log_signal(now_ist(), sym, "OPEN 5m", "check ran past 09:20", "stopped: first 5m candle closed")
-                late = True
-                self.candidate(now, book, sym, c["side"], check, rank[book], reason="check ran past 09:20", **c["nums"])
+            lst = self.standby[book]
+            quotes = self.client.quotes([c["sym"] for c in lst])
+            while lst and self.trader.can_enter(book):
+                c = lst.pop(0)
+                self.tick()
+                sym, side, sig = c["sym"], c["side"], c["sig"]
+                v = quotes.get(sym) or {}
+                ltp = float(v.get("lp") or 0)
+                lo, hi = float(v.get("low_price") or 0) or None, float(v.get("high_price") or 0) or None
+                ok, reason = strategy.standby_check(side, c["rng"], sig["stop_ref"], c["ltp"], c["open"], ltp, lo, hi)
+                nums = dict(c["nums"], ltp=ltp or None, move_pct=self.pct(strategy.open_move(side, c["open"], ltp)),
+                            beyond_pct=self.pct(strategy.beyond_range(side, c["rng"], ltp)) if ltp else None)
+                if ok:
+                    try:
+                        fut = self.universe[sym]["future"]
+                        per_lot = self.client.margin(fut, self.universe[sym]["lot"], side)
+                        if per_lot > self.trader.balance(book):
+                            ok, reason = False, "margin"
+                    except Exception as e:
+                        ok, reason = False, f"margin (lookup failed: {e})"[:80]
+                if not ok:
+                    log_signal(now, sym, "STANDBY_DROP", f"{book} rank {c['rank']} | LTP {ltp:g} (09:19:30 {c['ltp']:g}), "
+                               f"stop level {sig['stop_ref']:g}", f"dropped: {reason}")
+                    self.candidate(now, book, sym, side, check, c["rank"], reason=reason,
+                                   standby=f"dropped: {reason}", **nums)
+                    continue
+                sig = dict(sig, standby=True)
+                res = self.try_enter(now, sym, sig, book, sig["detail"] + f" | OPEN 5m STANDBY {self.rank_text(c, c['n'])}"
+                                     f" | LTP {ltp:g} vs 09:19:30 {c['ltp']:g}")
+                self.candidate(now, book, sym, side, check, c["rank"], res,
+                               standby="taken" if res.get("taken") else f"dropped: {res.get('reason')}", **nums)
+            if not lst:
+                self.standby.pop(book, None)
+
+    # ---------------- 1-lot margins (for the 09:19:30 ranking) ----------------
+    def load_margins(self):
+        try:
+            return json.loads(margins_file().read_text())
+        except Exception:
+            return {}
+
+    def prefetch_margins(self, now, syms, deadline=None):
+        """1-lot margin of each symbol's future + the price it was fetched at -> margins_file(). Stops at `deadline`."""
+        if not syms:
+            return
+        prices = self.client.ltp([self.universe[s]["future"] for s in syms if s in self.universe])
+        n = 0
+        for i, sym in enumerate(syms):
+            if deadline and now_ist() >= deadline:
+                log.info("margin prefetch: stopped at the deadline after %d of %d", n, len(syms))
+                break
+            if i % 10 == 0:
+                self.tick()
+            info = self.universe.get(sym)
+            px = prices.get(info["future"]) if info else None
+            if not px:
                 continue
-            res = self.try_enter(now_ist(), sym, c["sig"], book, c["sig"]["detail"] + f"; first 5m move {c['move'] * 100:.2f}%")
-            self.candidate(now, book, sym, c["side"], check, rank[book], res, **c["nums"])
-            if res.get("taken"):
-                taken[book] = sym
+            try:
+                m = self.client.margin(info["future"], info["lot"], "LONG")
+            except Exception as e:
+                log.warning("margin prefetch %s: %s", sym, e)
+                continue
+            self.lot_margins[info["future"]] = {"margin": m, "price": px, "at": now_ist().isoformat(timespec="seconds")}
+            n += 1
+        try:
+            f = margins_file()
+            tmp = f.with_name(f.name + ".tmp")
+            tmp.write_text(json.dumps(self.lot_margins))
+            os.replace(tmp, f)
+        except Exception as e:
+            log.warning("margin prefetch save: %s", e)
+        log.info("margin prefetch: %d of %d 1-lot margins", n, len(syms))
+
+    def stale_margins(self, now):
+        """Range symbols without a usable 1-lot margin prefetch (missing, or older than MARGIN_PREFETCH_MAX_AGE_H)."""
+        out = []
+        for sym in self.ranges:
+            info = self.universe.get(sym)
+            e = self.lot_margins.get(info["future"]) if info else None
+            try:
+                fresh = e and (now - datetime.fromisoformat(e["at"])) < timedelta(hours=config.MARGIN_PREFETCH_MAX_AGE_H)
+            except Exception:
+                fresh = False
+            if info and not fresh:
+                out.append(sym)
+        return out
+
+    def margin_estimate(self, sym, ltp):
+        """Prefetched 1-lot margin scaled by LTP / the price at prefetch; None if not prefetched."""
+        info = self.universe.get(sym)
+        e = self.lot_margins.get(info["future"]) if info else None
+        if not e or not e.get("price") or not ltp:
+            return None
+        return e["margin"] * ltp / e["price"]
 
     def exec_sleep(self, seconds):
         """Between entry child orders: keep handling commands and open positions."""
@@ -392,7 +553,7 @@ class Bot:
         live depth); the levels are then rebuilt on the actual average fill and filled quantity."""
         info, side = self.universe[sym], sig["side"]
         opening = sig.get("open_5m", False)          # 09:19:30 OPEN 5m breakout / breakdown
-        kind = f"TRIGGER {strat}" + (" OPEN 5m" if opening else "")
+        kind = f"TRIGGER {strat}" + (" OPEN 5m STANDBY" if sig.get("standby") else " OPEN 5m" if opening else "")
         res = {"taken": False, "reason": ""}
 
         def skip(reason, action):
@@ -472,7 +633,9 @@ class Bot:
         max_loss = config.MAX_LOSS_PCT * balance
         min_stop = config.OPEN_BO_MIN_STOP_PCT if opening else config.SHORT_MIN_STOP_PCT if strat == "2H RSI SHORT" else \
             config.LONG_MIN_STOP_PCT if strat == "2H RSI LONG" else 0.0
-        lv = strategy.levels(side, ltp, sig["stop_ref"], max_loss, qty, info["tick"], trail, min_stop) if ltp else None
+        max_stop = config.BREAKOUT_MAX_STOP_PCT if strat in ("1H BREAKOUT", "1H BREAKDOWN") and not opening else None
+        lv = strategy.levels(side, ltp, sig["stop_ref"], max_loss, qty, info["tick"], trail, min_stop, max_stop) \
+            if ltp else None
         if not lv:
             return skip("price past stop", f"skipped: price {ltp} already past stop level")
         # ---- capped IOC entry on the future ----
@@ -502,13 +665,17 @@ class Bot:
         qty = filled
         if sym == fut:   # FUTURES mode: the levels are rebuilt on the actual average fill and filled quantity
             ltp = avg
-            lv = strategy.levels(side, avg, sig["stop_ref"], max_loss, qty, info["tick"], trail, min_stop)
+            lv = strategy.levels(side, avg, sig["stop_ref"], max_loss, qty, info["tick"], trail, min_stop, max_stop)
             if not lv:
                 if not self.trader.paper:
                     self.trader.client.place_order(fut, qty, -1 if side == "LONG" else 1, 2)
                     self.tg.send(f"⚠️ {fut}: filled {qty} @ {avg:.2f}, already past the stop: closed at market.")
                 return skip("fill past stop", f"skipped: average fill {avg:.2f} already past the stop level")
-        res.update(stop_used=lv["stop"], stop_pct=abs(lv["stop"] - ltp) / ltp * 100)
+        res.update(stop_used=lv["stop"], stop_pct=abs(lv["stop"] - ltp) / ltp * 100, stop_basis=lv["stop_basis"])
+        if max_stop and lv["stop_basis"] == f"{max_stop:.0%} cap":
+            candle_stop = sig["stop_ref"] + (info["tick"] if side == "SHORT" else -info["tick"])
+            setup = (f"{setup} | range stop {candle_stop:g} ({abs(candle_stop - ltp) / ltp * 100:.2f}%) capped at "
+                     f"{max_stop:.0%} -> SL {lv['stop']}")
         if opening and lv["stop_basis"] != "candle":
             candle_stop = sig["stop_ref"] + (info["tick"] if side == "SHORT" else -info["tick"])
             setup = (f"{setup} | 5m stop {candle_stop:g} ({abs(candle_stop - ltp) / ltp * 100:.2f}%) "
@@ -585,6 +752,17 @@ class Bot:
         if self.next_arm_refresh is None or now >= self.next_arm_refresh:
             self.refresh_arms(now)
 
+        # 1-lot margins for the 09:19:30 ranking: after the evening refresh (tomorrow's opening ranges), or in the
+        # morning before 09:19:15 for any range without a recent one
+        if self.ranges and t >= config.MARKET_CLOSE and self.margin_evening_day != today and \
+                self.next_arm_refresh and self.next_arm_refresh.date() > today:
+            self.margin_evening_day = today
+            self.prefetch_margins(now, list(self.ranges))
+        if self.ranges and t < MARGIN_PREFETCH_BY and self.margin_morning_day != today:
+            self.margin_morning_day = today
+            self.prefetch_margins(now, self.stale_margins(now),
+                                  deadline=now.replace(hour=9, minute=19, second=15, microsecond=0))
+
         in_window = config.ENTRY_START <= t < config.ENTRY_CUTOFF
         b5, b15 = floor_to(now, 5), floor_to(now, 15)
         if b5 != self.last5 and now >= b5 + timedelta(seconds=8):
@@ -603,6 +781,9 @@ class Bot:
                     self.check_open_breakouts(now)
             else:
                 log.info("OPEN 5m check skipped: first reached at %s, after the first 5m candle", t.strftime("%H:%M:%S"))
+
+        if self.standby:
+            self.check_standby(now)
 
         bo_time = b15 + timedelta(minutes=config.BREAKOUT_CHECK_MINUTE)
         if b15 != self.last_bo and bo_time <= now < b15 + timedelta(minutes=15):

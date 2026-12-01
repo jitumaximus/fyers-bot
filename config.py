@@ -75,8 +75,28 @@ OPEN_BO_MIN_STOP_PCT = 0.003
 # Move band (25 Nov): at the 09:19:30 check only breaks whose first 5m move (LTP vs the 09:15 open, in the breakout
 # direction) is between these qualify; the rest are skipped and logged in candidates.csv as "outside move band".
 # Among those that qualify the biggest move is taken first (before 25 Nov: the furthest beyond the range first).
-OPEN_BO_MIN_MOVE_PCT = 0.01
+OPEN_BO_MIN_MOVE_PCT = 0.003     # 0.3% since 2 Dec 2026 (25 Nov - 1 Dec: 1%)
 OPEN_BO_MAX_MOVE_PCT = 0.02
+# Ranking (2 Dec 2026), per book, of the 09:19:30 candidates in the move band (replaces "biggest move first"):
+#   0) skip a candidate whose 1 lot needs more margin than the book's balance. The 1-lot margin is prefetched for every
+#      1H range after the evening refresh (or before 09:19:15 if missing) and scaled by LTP / the price at prefetch;
+#      try_enter still checks the exact margin. Logged "1 lot needs ₹X > balance".
+#   1) liquidity: split into the more liquid half and the less liquid half by today's traded value so far (quote
+#      volume x LTP; one quote call, the top-5 depth would need one call per symbol and could not finish before 09:20).
+#      Odd count: the middle one goes to the more liquid half. The more liquid half ranks first.
+#   2) within each half: the tightest 1H range first (body high - body low) / body low.
+#   3) tie-break: the tightest stop first (stop distance % from the LTP, after the 0.3% minimum).
+# Top candidate is taken; if its entry fails the next is tried. The untried ones go on the standby list until
+# OPEN_BO_STANDBY_UNTIL: when the book becomes free (any exit), the next one in rank order is entered ("OPEN 5m STANDBY")
+# only if its stop level (first 5m candle low / high as of 09:19:30) has not been traded since, its move from the 09:15
+# open is still in the band with the LTP beyond the range edge, the LTP is no more than OPEN_BO_STANDBY_MAX_MOVE_PCT
+# beyond its 09:19:30 LTP, and 1 lot fits the margin; otherwise STANDBY_DROP with the reason and the next is tried.
+OPEN_BO_STANDBY_UNTIL = time(9, 45)
+OPEN_BO_STANDBY_MAX_MOVE_PCT = 0.005
+MARGIN_PREFETCH_MAX_AGE_H = 96      # an older 1-lot margin prefetch is fetched again in the morning (weekend = ok)
+# Minute-12 15m check (1H BREAKOUT / 1H BREAKDOWN, 2 Dec 2026): stop = the closest to entry of the range stop, this
+# share of the entry, or the 10%-of-account cap (stop_basis "2% cap"). Not applied to the 09:19:30 OPEN 5m entries.
+BREAKOUT_MAX_STOP_PCT = 0.02
 # Entry execution (25 Nov 2026, all books; execution.py): capped IOC limit orders on the future instead of a market
 # order (paper: simulated on the live 5-level depth instead of filling at the LTP). Reference = best ask (long) /
 # best bid (short) at the signal; cap = reference +/- ENTRY_SLIP_CAP_PCT; children of at most what rests at the best

@@ -181,11 +181,12 @@ def trail_stop(side, entry, risk, price, stop, tick):
     return None, None
 
 
-def levels(side, entry, stop_ref, max_loss, qty, tick, trail=False, min_stop_pct=0.0):
+def levels(side, entry, stop_ref, max_loss, qty, tick, trail=False, min_stop_pct=0.0, max_stop_pct=None):
     """Stop = whichever is closer: one tick beyond the candle, or the price where the loss
     reaches max_loss (10% of the account). Target = RISK_REWARD x the chosen stop distance.
     Breakeven trigger = BREAKEVEN_AT_R x the stop distance in profit. trail=True: no target (trend-day trail).
     min_stop_pct: a candle stop closer than this share of the entry is widened to it (still capped at 10% loss).
+    max_stop_pct: the stop is also never further than this share of the entry (stop_basis "2% cap").
     Returns dict or None if invalid."""
     cap_dist = max_loss / qty
     if side == "SHORT":
@@ -199,8 +200,11 @@ def levels(side, entry, stop_ref, max_loss, qty, tick, trail=False, min_stop_pct
     widened = candle_dist < entry * min_stop_pct
     if widened:
         candle_dist = entry * min_stop_pct
-    dist = min(candle_dist, cap_dist)
-    stop_basis = ("10% capital" if candle_dist > cap_dist else f"min {min_stop_pct:.1%}" if widened else "candle")
+    pct_dist = entry * max_stop_pct if max_stop_pct else float("inf")
+    dist = min(candle_dist, cap_dist, pct_dist)
+    stop_basis = ("10% capital" if cap_dist < candle_dist and cap_dist <= pct_dist else
+                  f"{max_stop_pct:.0%} cap" if pct_dist < candle_dist else
+                  f"min {min_stop_pct:.1%}" if widened else "candle")
     if side == "SHORT":
         stop = _round_tick(entry + dist, tick, "down")       # round toward entry so loss stays within the cap
         target = _round_tick(entry - config.RISK_REWARD * dist, tick, "near")
@@ -289,6 +293,43 @@ def open_move(side, day_open, ltp):
 
 def in_move_band(move):
     return move is not None and config.OPEN_BO_MIN_MOVE_PCT <= move <= config.OPEN_BO_MAX_MOVE_PCT
+
+
+def planned_stop_pct(side, ltp, stop_ref, tick, min_stop_pct):
+    """Stop distance (share of the LTP) an OPEN 5m entry at the LTP would get: 1 tick beyond the 5m candle, at least
+    min_stop_pct (the 10%-of-account cap needs the size, so it is left out here)."""
+    stop = stop_ref - tick if side == "LONG" else stop_ref + tick
+    return max(abs(ltp - stop) / ltp, min_stop_pct) if ltp else None
+
+
+def rank_open(cands):
+    """Rank one book's 09:19:30 candidates (dicts with "turnover", "range_pct", "stop_pct"); sets "rank" (1 = take
+    first) and "liq_half" ("more" / "less"). More liquid half (by turnover, odd count: the middle one goes there)
+    first; within each half the tightest 1H range, then the tightest stop. Returns the ranked list."""
+    by_liq = sorted(cands, key=lambda c: -(c.get("turnover") or 0))
+    n_more = (len(by_liq) + 1) // 2
+    for i, c in enumerate(by_liq):
+        c["liq_half"] = "more" if i < n_more else "less"
+    ranked = sorted(cands, key=lambda c: (c["liq_half"] != "more", c["range_pct"], c["stop_pct"]))
+    for i, c in enumerate(ranked, 1):
+        c["rank"] = i
+    return ranked
+
+
+def standby_check(side, rng, stop_level, ltp_0919, day_open, ltp, day_low, day_high):
+    """Standby re-check (before OPEN_BO_STANDBY_UNTIL) of a ranked 09:19:30 candidate when its book is free.
+    stop_level = the first 5m candle's low (long) / high (short) as of 09:19:30. Returns (ok, reason)."""
+    if not ltp:
+        return False, "no price"
+    if side == "LONG" and day_low is not None and day_low < stop_level or \
+            side == "SHORT" and day_high is not None and day_high > stop_level:
+        return False, "stop traded"
+    if not in_move_band(open_move(side, day_open, ltp)) or beyond_range(side, rng, ltp) <= 0:
+        return False, "outside move band"
+    lim = config.OPEN_BO_STANDBY_MAX_MOVE_PCT
+    if side == "LONG" and ltp > ltp_0919 * (1 + lim) or side == "SHORT" and ltp < ltp_0919 * (1 - lim):
+        return False, f"moved more than {lim:.1%}"
+    return True, ""
 
 
 def range_gap(side, rng, day_open):
