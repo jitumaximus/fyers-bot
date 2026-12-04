@@ -30,8 +30,15 @@ SIGNAL_SOURCE = os.getenv("SIGNAL_SOURCE", "FUTURES").strip().upper()
 PRICE_LABEL = "Future" if SIGNAL_SOURCE == "FUTURES" else "Spot"
 # ALL = every F&O underlying, or a comma list of underlyings, e.g. "RELIANCE,SBIN,NIFTY"
 UNIVERSE = os.getenv("UNIVERSE", "ALL").strip().upper()
-INDEX_UNDERLYINGS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
-INCLUDE_INDICES = _bool("INCLUDE_INDICES", True)   # trade index futures too (needs SIGNAL_SOURCE=FUTURES)
+# 4 Dec 2026: stock futures only. Index futures are left out of every book, the 09:19:30 check and the standby list:
+# every future the symbol master marks as an index future (instrument type 11, FUTIDX; stock futures are 13, FUTSTK)
+# and every underlying named here (comma list in .env overrides; SENSEX / BANKEX are BSE, listed in case they appear)
+EXCLUDE_INDEX_FUTURES = sorted({x.strip().upper() for x in os.getenv(
+    "EXCLUDE_INDEX_FUTURES", "NIFTY,BANKNIFTY,FINNIFTY,MIDCPNIFTY,NIFTYNXT50,NIFTYFPI,SENSEX,BANKEX,SENSEX50"
+).split(",") if x.strip()})
+INDEX_UNDERLYINGS = set(EXCLUDE_INDEX_FUTURES)       # kept name (older code / scripts)
+STOCK_FUTURE_TYPE = "13"                             # symbol master column 2: 13 = FUTSTK, 11 = FUTIDX
+INCLUDE_INDICES = False                              # index futures were scanned until 4 Dec 2026 (INCLUDE_INDICES)
 CONTRACT_SWITCH_DAY = 22   # before the 22nd trade the current month's future, from the 22nd the next month's
 
 # ---------- Strategy ----------
