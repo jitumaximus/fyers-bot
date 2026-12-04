@@ -58,6 +58,9 @@ def target_month(today: date):
     return (today.year + 1, 1) if today.month == 12 else (today.year, today.month + 1)
 
 
+EXCLUDED = []          # index-future underlyings left out by the last select_contracts() (logged at startup)
+
+
 def select_contracts(df: pd.DataFrame, today: date) -> dict:
     """From the raw NSE_FO symbol master, returns {symbol: {underlying, lot, tick, expiry}}
     with one future per underlying, expiring in the target month."""
@@ -67,8 +70,11 @@ def select_contracts(df: pd.DataFrame, today: date) -> dict:
     year, month = target_month(today)
     df = df[df["expiry"].apply(lambda d: d.year == year and d.month == month and d >= today)]
 
-    if not (config.INCLUDE_INDICES and config.SIGNAL_SOURCE == "FUTURES"):
-        df = df[~df[13].isin(config.INDEX_UNDERLYINGS)]
+    # 4 Dec 2026: stock futures only (EXCLUDE_INDEX_FUTURES names + every index-type future)
+    is_index = (df[2].astype(str) != config.STOCK_FUTURE_TYPE) | df[13].astype(str).str.upper().isin(
+        config.EXCLUDE_INDEX_FUTURES)
+    EXCLUDED[:] = sorted(set(df.loc[is_index, 13].astype(str)))
+    df = df[~is_index]
     if config.UNIVERSE != "ALL":
         wanted = {u.strip() for u in config.UNIVERSE.split(",")}
         df = df[df[13].isin(wanted)]

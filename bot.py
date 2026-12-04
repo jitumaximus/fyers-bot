@@ -11,6 +11,7 @@ from datetime import datetime, time as dtime, timedelta
 import config
 import execution
 import strategy
+import fyers_client
 from fyers_client import AuthError, FyersClient, now_ist
 from telegram_bot import Telegram
 from trader import BOOKS, Trader, label, log_candidate, log_signal
@@ -698,7 +699,7 @@ class Bot:
         self.tg.send(f"🤖 Fyers bot started — {'PAPER' if self.trader.paper else '⚠️ LIVE'} mode, "
                      f"{len(BOOKS)} independent strategies × ₹{config.STARTING_CAPITAL:,.0f}, "
                      + (f"scanning and trading the futures of {config.UNIVERSE} F&O "
-                        f"{'stocks + indices' if config.INCLUDE_INDICES else 'stocks'} (signals on the future's price)."
+                        f"stocks only, index futures excluded (signals on the future's price)."
                         if config.SIGNAL_SOURCE == "FUTURES" else
                         f"scanning spot of {config.UNIVERSE} F&O stocks, trading their futures."))
         while True:
@@ -732,6 +733,13 @@ class Bot:
             self.trader.new_day(today)
             self.next_arm_refresh = None
             log.info("universe loaded: %d symbols (signals on %s)", len(self.universe), config.PRICE_LABEL.lower())
+            if not getattr(self, "index_logged", False):          # 4 Dec 2026: once per start
+                self.index_logged = True
+                found = list(fyers_client.EXCLUDED)
+                log.info("index futures excluded from every book (EXCLUDE_INDEX_FUTURES %s + every index-type "
+                         "future): %s", ",".join(config.EXCLUDE_INDEX_FUTURES), ", ".join(found) or "none this month")
+                self.tg.send(f"Index futures excluded (stock futures only): {', '.join(found) or 'none'}. "
+                             f"{len(self.universe)} stock futures in the universe.")
 
         self.tick()
 
