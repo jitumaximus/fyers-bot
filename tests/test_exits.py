@@ -54,6 +54,28 @@ class Exits(unittest.TestCase):
         self.c.books["NSE:UP"] = ([(1030.0, 100), (1028.0, 50), (1027.0, 50), (1026.0, 50), (1025.0, 50)],
                                   [(1030.05, 999)])
 
+    def test_best_r_tracked_and_saved(self):
+        """8 Dec 2026: best move since entry in R (dashboard only), saved to state.json in 0.1R steps."""
+        p = self.open_long()                                     # 1005, initial stop 992.45, R 12.55
+        self.assertEqual(p["best_r"], 0.0)
+        self.tr.check("1H BREAKOUT", 1000.0, 1000.0)             # against us: best stays 0
+        self.assertEqual(p["best_r"], 0.0)
+        self.tr.check("1H BREAKOUT", 1023.83, 1023.83)           # +1.5R (breakeven moved too)
+        self.assertEqual(p["best_r"], 1.5)
+        self.assertTrue(p["at_breakeven"])
+        self.tr.check("1H BREAKOUT", 1010.0, 1010.0)             # back down: best keeps 1.5
+        self.assertEqual(p["best_r"], 1.5)
+        saved = json.loads(base.config.DATA_DIR.joinpath("state.json").read_text())
+        self.assertEqual(saved["books"]["1H BREAKOUT"]["position"]["best_r"], 1.5)
+        self.tr.check("1H BREAKOUT", 1042.7, 1042.7)             # 3R: trail as before, best 3.0
+        self.assertEqual((p["stop"], p["trail_r"], p["best_r"]), (1030.1, 3, 3.0))
+
+    def test_best_r_missing_on_old_position(self):
+        p = self.open_long()
+        p.pop("best_r")                                          # opened before the change
+        self.tr.check("1H BREAKOUT", 1011.28, 1011.28)          # +0.5R
+        self.assertEqual(p["best_r"], 0.5)
+
     def test_trail_stop_deep_book_exits_at_market(self):
         self.open_long()
         self.to_trail()

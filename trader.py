@@ -230,7 +230,7 @@ class Trader:
             "spot": spot, "future": future, "strategy": name, "side": side, "qty": qty,
             "spot_entry": spot_entry, "stop": lv["stop"], "target": lv["target"], "initial_stop": lv["stop"],
             "breakeven_at": lv["breakeven_at"], "at_breakeven": False, "stop_basis": lv["stop_basis"],
-            "trail": lv.get("trail", False), "risk": lv["risk_per_unit"], "trail_r": None, "tick": fut_tick,
+            "trail": lv.get("trail", False), "risk": lv["risk_per_unit"], "trail_r": None, "best_r": 0.0, "tick": fut_tick,
             "fut_entry": fut_entry, "margin": margin, "entry_time": datetime.now(IST).isoformat(timespec="seconds"),
             "setup": setup, "entry_id": entry_id, "backup_id": backup_id, "backup_stop": backup_stop,
             "exit_error": None, "exec": fill or {}, "lot": lot or qty, "pending": None}
@@ -305,6 +305,7 @@ class Trader:
                 return
         if spot_ltp is None:
             return
+        self._track_best_r(p, spot_ltp)
         if p.get("pending"):
             self._step_exit(name, spot_ltp)
             return
@@ -335,6 +336,20 @@ class Trader:
             self.save()
             self.notify(f"🛡 {short_name(p['spot'])} [{label(name)}] hit 1:{config.BREAKEVEN_AT_R:g} at {spot_ltp}. "
                         f"Stop moved to entry {p['spot_entry']}.")
+
+    def _track_best_r(self, p, spot_ltp):
+        """8 Dec 2026, dashboard only (no effect on exits): the best move since entry in R, 1R = entry -> the stop at
+        entry (initial_stop). Kept in p["best_r"] (>= 0); state.json is saved when it grows by a 0.1R step.
+        A position opened before this change starts from its first price check."""
+        r0 = abs(p["spot_entry"] - (p.get("initial_stop") or p["stop"]))
+        if r0 <= 0:
+            return
+        r = round((spot_ltp - p["spot_entry"]) * (1 if p["side"] == "LONG" else -1) / r0, 2)
+        old = p.get("best_r")
+        if old is None or r > old:
+            p["best_r"] = max(r, 0.0)
+            if old is None or int(p["best_r"] * 10) > int(old * 10):
+                self.save()
 
     def square_off(self, reason="15:15 SQUARE-OFF"):
         """Close every open position (all books) at market; a pending limit exit sends its rest at market."""
