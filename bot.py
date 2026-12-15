@@ -15,7 +15,8 @@ import strategy
 import fyers_client
 from fyers_client import AuthError, FyersClient, now_ist
 from telegram_bot import Telegram
-from trader import BOOKS, Trader, label, log_candidate, log_signal
+import re
+from trader import BOOKS, Trader, charges, label, log_candidate, log_signal
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s",
                     handlers=[logging.FileHandler(config.DATA_DIR / "bot.log"), logging.StreamHandler()])
@@ -58,6 +59,19 @@ def margins_file():
 MARGIN_PREFETCH_BY = dtime(9, 19, 15)   # a morning prefetch must stop by then (the 09:19:30 check comes first)
 
 
+def alert_qty(a):
+    """Units of an NSE alert's suggested size, from its size_note ("2 lot(s) = 3650 qty ..." / "1 lot (500) needs ..."
+    / "1 lot = 500 ...")."""
+    m = re.search(r"= ([\d.]+) qty", a.get("size_note") or "") or re.search(r"1 lot \((\d+)\)", a.get("size_note") or "") \
+        or re.search(r"1 lot = (\d+)", a.get("size_note") or "")
+    return float(m.group(1)) if m else 0.0
+
+
+def alert_day_at(a, hh, mm):
+    d = datetime.fromtimestamp(a["time_ts"], fyers_client.IST)
+    return d.replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
+
+
 def floor_to(dt, minutes):
     return dt.replace(minute=dt.minute - dt.minute % minutes, second=0, microsecond=0)
 
@@ -69,6 +83,8 @@ class Bot:
     last_alert_track = 0.0
     preopen_day = None
     open_label, open_at = "OPEN 5m", "09:19:30"
+    outcomes = None
+    last_outcome_pass = 0.0
 
     def __init__(self):
         self.tg = Telegram()
@@ -100,6 +116,11 @@ class Bot:
         self.alert_seen = set()        # (book, symbol, setup key) already alerted
         self.last_alert_track = 0.0
         self.preopen_day = None        # day the pre-open 1H range refresh ran
+        # would-be trade of every alert (alerts.Outcomes -> data/alert_outcomes.csv): paper-book exits on 1m candles,
+        # forced close 15:15, real charges, the alert's suggested size; NSE fills at the level (paper slippage ~0)
+        self.outcomes = alerts.Outcomes(config.DATA_DIR, lambda side, e, x, q: charges(side, e, x, q)["total_charges"],
+                                        alert_qty, lambda a: alert_day_at(a, 15, 15))
+        self.last_outcome_pass = 0.0
         self.open_label, self.open_at = "OPEN 5m", "09:19:30"
 
     # ---------------- helpers ----------------
@@ -135,6 +156,37 @@ class Bot:
         if self.alerts:
             self.alerts.flush()
             self.track_alerts()
+            self.outcome_pass()
+
+    def outcome_pass(self):
+        """Every 5 min (and at start): the would-be trades of the alerts not finished yet, on today's 1m candles
+        (one history call per symbol). Runs whether alerts are on or off (they are recorded either way)."""
+        if not self.outcomes or time.time() - self.last_outcome_pass < 300:
+            return
+        self.last_outcome_pass = time.time()
+        due = self.outcomes.due(list(self.alerts.live.values()))
+        if not due:
+            return
+        by = {}
+        for a in due:
+            by.setdefault(a["symbol"], []).append(a)
+        n = 0
+        for sym, lst in by.items():
+            self.tick()
+            days = max(1, min(5, int((time.time() - min(a["time_ts"] for a in lst)) // 86400) + 1))
+            try:
+                df = self.client.history(sym, 1, days=days)
+            except AuthError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("alert outcome candles %s: %s", sym, e)
+                continue
+            cs = [{"t": int(r.ts.timestamp()), "o": float(r.open), "h": float(r.high), "l": float(r.low),
+                   "c": float(r.close)} for r in df.itertuples()] if not df.empty else []
+            for a in lst:
+                n += self.outcomes.update(a, cs) is not None
+        self.outcomes.save()
+        log.info("alert outcomes: %d of %d alerts updated (%d symbols)", n, len(due), len(by))
 
     def alerts_on(self):
         return bool(self.alerts) and config.ALERTS_ENABLED and self.alerts.enabled()
@@ -147,11 +199,16 @@ class Bot:
         t = now_ist().time()
         if not (config.MARKET_OPEN <= t <= dtime(15, 31)):
             return
-        syms = self.alerts.watched()
+        rows = self.outcomes.rows.values() if self.outcomes else []
+        syms = sorted(set(self.alerts.watched()) | {r["symbol"] for r in rows if r.get("status") == "live"})
         if not syms:
             return
         try:
-            self.alerts.track(self.client.ltp(syms))
+            px = self.client.ltp(syms)
+            self.alerts.track(px)
+            if self.outcomes:
+                self.outcomes.mark(px)
+                self.outcomes.save()
         except AuthError:
             raise
         except Exception as e:  # noqa: BLE001

@@ -13,6 +13,7 @@ Settings: a small JSON file shared by both bots, {"nse": true, "crypto": true}; 
 /alerts nse|crypto on|off. Missing file = both on.
 """
 import csv
+import math
 import json
 import logging
 import os
@@ -263,3 +264,160 @@ class Alerts:
         with open(tmp, "w") as fh:
             json.dump(self.status, fh)
         os.replace(tmp, self.status_file)
+
+
+# ---------------- would-be trades (15 Dec 2026): alert_outcomes.csv ----------------
+OUTCOME_COLS = ["id", "time", "bot", "strategy", "symbol", "side", "entry", "entry_fill", "stop", "target", "qty",
+                "status", "exit_time", "exit_price", "exit_reason", "r", "pnl", "charges", "mfe_r", "mae_r", "mark_r",
+                "mark_price", "checked_to", "updated"]
+FINAL = ("target", "stop", "breakeven", "trail", "time")
+
+
+def _ts(x):
+    return x.timestamp() if hasattr(x, "timestamp") else float(x)
+
+
+def simulate(side, entry, stop, target, qty, candles, end_ts, cost, slip_entry=0.0, slip_stop=0.0, slip_other=0.0,
+             trail_start_r=3, trail_gap_r=1, be_r=1.0):
+    """The would-be trade of an alert, on 1-minute candles that START after the alert's minute
+    (candles: [{"t": start epoch s, "o", "h", "l", "c"}], sorted). Paper-book rules: stop; breakeven at be_r;
+    with a target: exit there (2R); without one: trail from trail_start_r in whole R, trail_gap_r behind. A candle that
+    touches both the stop and the target: stop first. A candle opening beyond the stop / target fills at its open.
+    end_ts: forced exit at the open of the first candle starting at or after it ("time"; NSE 15:15, crypto +24 h).
+    Levels move only after a candle closes (a breakeven / trail reached inside a candle protects from the next one).
+    cost(side, entry_fill, exit_px, qty) -> charges. slip_*: shares of the price (entry; stop / breakeven / trail
+    exits; target / time exits), always against the trade. R = net P&L / (|entry - stop| x qty).
+    Returns a dict: status ("live" or a FINAL reason), exit_ts, exit_price, r, pnl, charges, mfe_r, mae_r, mark_r,
+    mark_price, checked_to (start of the last candle used)."""
+    sg = 1 if side == "LONG" else -1
+    r0 = abs(entry - stop)
+    if not r0 or not qty:
+        return None
+    fill = entry * (1 + sg * slip_entry)
+    st, be, trail_n = stop, False, 0
+    mfe = mae = 0.0
+    out = {"status": "live", "exit_ts": None, "exit_price": None, "checked_to": None}
+
+    def close(px, why, t, slip):
+        px = px * (1 - sg * slip)
+        ch = cost(side, fill, px, qty)
+        net = (px - fill) * sg * qty - ch
+        out.update(status=why, exit_ts=t, exit_price=round(px, 8), charges=round(ch, 4), pnl=round(net, 4),
+                   r=round(net / (r0 * qty), 3))
+
+    last = None
+    for c in candles:
+        if c["t"] >= end_ts:
+            close(c["o"], "time", c["t"], slip_other)
+            break
+        lo, hi = (c["l"], c["h"]) if sg > 0 else (c["h"], c["l"])          # adverse, favourable
+        mfe = max(mfe, (hi - entry) * sg / r0)
+        mae = min(mae, (lo - entry) * sg / r0)
+        out["checked_to"] = c["t"]
+        last = c
+        if (lo - st) * sg <= 0:                                            # stop touched (stop first)
+            px = c["o"] if (c["o"] - st) * sg < 0 else st
+            close(px, "trail" if trail_n else "breakeven" if be else "stop", c["t"] + 60, slip_stop)
+            break
+        if target is not None and (hi - target) * sg >= 0:
+            px = c["o"] if (c["o"] - target) * sg > 0 else target
+            close(px, "target", c["t"] + 60, slip_other)
+            break
+        if not be and mfe >= be_r:
+            st, be = entry, True
+        if target is None and mfe >= trail_start_r:
+            n = int(math.floor(mfe + 1e-9))
+            new = entry + sg * (n - trail_gap_r) * r0
+            if (new - st) * sg > 0:
+                st, trail_n = new, n
+    out.update(mfe_r=round(mfe, 3), mae_r=round(mae, 3))
+    if out["status"] == "live":
+        px = last["c"] if last else entry
+        ch = cost(side, fill, px, qty)
+        net = (px - fill) * sg * qty - ch
+        out.update(mark_price=px, mark_r=round(net / (r0 * qty), 3), pnl=round(net, 4), charges=round(ch, 4))
+    return out
+
+
+class Outcomes:
+    """alert_outcomes.csv: one row per alert (its would-be trade), rewritten atomically on change.
+    qty_of(alert) -> the suggested size in units; end_of(alert) -> forced-exit epoch; cost / slips: see simulate."""
+
+    def __init__(self, data_dir, cost, qty_of, end_of, slips=(0.0, 0.0, 0.0)):
+        self.path = os.path.join(str(data_dir), "alert_outcomes.csv")
+        self.cost, self.qty_of, self.end_of, self.slips = cost, qty_of, end_of, slips
+        self.rows = {}
+        try:
+            with open(self.path, newline="") as fh:
+                for r in csv.DictReader(fh):
+                    self.rows[r["id"]] = r
+        except FileNotFoundError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.warning("alert_outcomes.csv load: %s", e)
+
+    def due(self, alerts):
+        """Alerts (Alerts.live values) whose would-be trade is not finished."""
+        return [a for a in alerts if (self.rows.get(a["id"]) or {}).get("status") not in FINAL]
+
+    def update(self, a, candles, now=None):
+        """candles: 1-minute candles of a's symbol ({"t","o","h","l","c"}); the ones starting after the alert's
+        minute are used. Returns the row (None if the alert has no usable levels)."""
+        try:
+            now = now or time.time()
+            start = int(a["time_ts"]) // 60 * 60 + 60
+            cs = [c for c in candles if c["t"] >= start]
+            qty = self.qty_of(a)
+            end = self.end_of(a)
+            res = simulate(a["side"], a["entry"], a["stop"], a.get("target"), qty, cs, end, self.cost, *self.slips)
+            if res is None:
+                return None
+            if res["status"] == "live" and now >= end + 120 and not cs:
+                return None                                   # no candles at all: leave it (data missing)
+            iso = lambda t: datetime.fromtimestamp(t, IST).isoformat(timespec="seconds") if t else ""  # noqa: E731
+            sg = 1 if a["side"] == "LONG" else -1
+            row = {"id": a["id"], "time": iso(a["time_ts"]), "bot": a.get("bot", ""), "strategy": a["strategy"],
+                   "symbol": a["symbol"], "side": a["side"], "entry": a["entry"],
+                   "entry_fill": round(a["entry"] * (1 + sg * self.slips[0]), 8), "stop": a["stop"],
+                   "target": "" if a.get("target") is None else a["target"], "qty": qty, "status": res["status"],
+                   "exit_time": iso(res.get("exit_ts")), "exit_price": res.get("exit_price") or "",
+                   "exit_reason": {"target": "2R target", "stop": "stop", "breakeven": "breakeven stop",
+                                   "trail": "trailing stop", "time": "time exit (15:15 / 24 h)"}.get(res["status"], ""),
+                   "r": "" if res["status"] == "live" else res.get("r", ""), "pnl": res.get("pnl", ""),
+                   "charges": res.get("charges", ""), "mfe_r": res.get("mfe_r", ""), "mae_r": res.get("mae_r", ""),
+                   "mark_r": res.get("mark_r", "") if res["status"] == "live" else "",
+                   "mark_price": res.get("mark_price", "") if res["status"] == "live" else "",
+                   "checked_to": iso(res.get("checked_to")), "updated": iso(now)}
+            self.rows[a["id"]] = row
+            return row
+        except Exception as e:  # noqa: BLE001
+            log.warning("alert outcome %s: %s", a.get("id"), e)
+            return None
+
+    def mark(self, prices, now=None):
+        """Mark-to-market of the live would-be trades from last prices (between candle passes)."""
+        now = now or time.time()
+        for r in self.rows.values():
+            px = prices.get(r["symbol"]) if r.get("status") == "live" else None
+            if not px:
+                continue
+            try:
+                e, s, q = float(r["entry_fill"]), float(r["stop"]), float(r["qty"])
+                sg = 1 if r["side"] == "LONG" else -1
+                net = (px - e) * sg * q - self.cost(r["side"], e, px, q)
+                r.update(mark_price=px, mark_r=round(net / (abs(float(r["entry"]) - s) * q), 3), pnl=round(net, 4),
+                         updated=datetime.fromtimestamp(now, IST).isoformat(timespec="seconds"))
+            except (TypeError, ValueError, ZeroDivisionError):
+                continue
+
+    def save(self):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=OUTCOME_COLS, extrasaction="ignore")
+                w.writeheader()
+                for r in sorted(self.rows.values(), key=lambda r: r.get("time") or ""):
+                    w.writerow(r)
+            os.replace(tmp, self.path)
+        except Exception as e:  # noqa: BLE001
+            log.warning("alert_outcomes.csv save: %s", e)
