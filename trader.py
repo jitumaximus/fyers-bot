@@ -157,6 +157,21 @@ def _new_book():
             "day_trades": 0, "position": None}
 
 
+def equity_charges(side, entry, exit_, qty):
+    """Equity intraday charges (config EQ_*) of one round trip: brokerage x 2 orders, STT on the sell side, NSE
+    transaction charge + SEBI fee on turnover, stamp duty on the buy side, GST on brokerage + transaction + SEBI.
+    Returns {brokerage, stt, exch, sebi, stamp, gst, total_charges}, each rounded to 2 decimals."""
+    ev, xv = abs(entry) * qty, abs(exit_) * qty
+    buy, sell = (ev, xv) if side == "LONG" else (xv, ev)
+    t = buy + sell
+    out = {"brokerage": round(config.EQ_BROKERAGE_PER_ORDER * 2, 2), "stt": round(config.EQ_STT_SELL_PCT * sell, 2),
+           "exch": round(config.EQ_EXCH_TXN_PCT * t, 2), "sebi": round(config.EQ_SEBI_PER_CRORE * t / 1e7, 2),
+           "stamp": round(config.EQ_STAMP_BUY_PCT * buy, 2)}
+    out["gst"] = round(config.EQ_GST_PCT * (out["brokerage"] + out["exch"] + out["sebi"]), 2)
+    out["total_charges"] = round(sum(out.values()), 2)
+    return out
+
+
 class Trader:
     def __init__(self, client, notify):
         self.client = client

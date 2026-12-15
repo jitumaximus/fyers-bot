@@ -173,6 +173,12 @@ class OpenCheck(Base):
 
 
 class Minute12(Base):
+    def setUp(self):                    # the minute-12 paper entries (15 Dec 2026: off by default, BO_OPENING_ONLY)
+        super().setUp()
+        saved = config.BO_OPENING_ONLY
+        config.BO_OPENING_ONLY = False
+        self.addCleanup(lambda: setattr(config, "BO_OPENING_ONLY", saved))
+
     def test_busy_book_and_ranked_lower(self):
         ranges = {"A": rng(98, 100), "B": rng(98, 100), "S": rng(100, 102)}
         quotes = {"A": q(0, 0, 0, 101.0), "B": q(0, 0, 0, 100.5), "S": q(0, 0, 0, 99.0)}

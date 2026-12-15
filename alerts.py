@@ -341,7 +341,8 @@ def simulate(side, entry, stop, target, qty, candles, end_ts, cost, slip_entry=0
 
 class Outcomes:
     """alert_outcomes.csv: one row per alert (its would-be trade), rewritten atomically on change.
-    qty_of(alert) -> the suggested size in units; end_of(alert) -> forced-exit epoch; cost / slips: see simulate."""
+    qty_of(alert) -> the suggested size in units; end_of(alert) -> forced-exit epoch; cost(side, entry, exit, qty,
+    symbol) -> charges; slips: see simulate."""
 
     def __init__(self, data_dir, cost, qty_of, end_of, slips=(0.0, 0.0, 0.0)):
         self.path = os.path.join(str(data_dir), "alert_outcomes.csv")
@@ -369,7 +370,8 @@ class Outcomes:
             cs = [c for c in candles if c["t"] >= start]
             qty = self.qty_of(a)
             end = self.end_of(a)
-            res = simulate(a["side"], a["entry"], a["stop"], a.get("target"), qty, cs, end, self.cost, *self.slips)
+            cost = lambda side, e, x, q: self.cost(side, e, x, q, a["symbol"])  # noqa: E731
+            res = simulate(a["side"], a["entry"], a["stop"], a.get("target"), qty, cs, end, cost, *self.slips)
             if res is None:
                 return None
             if res["status"] == "live" and now >= end + 120 and not cs:
@@ -404,7 +406,7 @@ class Outcomes:
             try:
                 e, s, q = float(r["entry_fill"]), float(r["stop"]), float(r["qty"])
                 sg = 1 if r["side"] == "LONG" else -1
-                net = (px - e) * sg * q - self.cost(r["side"], e, px, q)
+                net = (px - e) * sg * q - self.cost(r["side"], e, px, q, r["symbol"])
                 r.update(mark_price=px, mark_r=round(net / (abs(float(r["entry"]) - s) * q), 3), pnl=round(net, 4),
                          updated=datetime.fromtimestamp(now, IST).isoformat(timespec="seconds"))
             except (TypeError, ValueError, ZeroDivisionError):

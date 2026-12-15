@@ -89,12 +89,18 @@ def build_universe(fo: pd.DataFrame, cm: pd.DataFrame, today: date) -> dict:
     FUTURES mode: the scan symbol IS the future (stocks and, if enabled, indices) - everything runs on its price.
     SPOT mode: the scan symbol is the stock's EQ listing and only orders go to the future (indices excluded)."""
     futures = select_contracts(fo, today)
+    spot_by_underlying = {}
+    if not cm.empty and all(c in cm.columns for c in (4, 9, 13)):
+        cm = cm[pd.to_numeric(cm[4], errors="coerce").notna()]
+        cm = cm[cm[9].astype(str).str.endswith("-EQ")]
+        spot_by_underlying = {str(r[13]): (str(r[9]), float(r[4])) for _, r in cm.iterrows()}
     if config.SIGNAL_SOURCE == "FUTURES":
+        # 15 Dec 2026: + the stock's cash listing ("spot", "spot_tick") for the alerts on spot prices
         return {fut: {"underlying": f["underlying"], "future": fut, "lot": f["lot"], "fut_tick": f["tick"],
-                      "tick": f["tick"], "expiry": f["expiry"]} for fut, f in futures.items()}
-    cm = cm[pd.to_numeric(cm[4], errors="coerce").notna()]
-    cm = cm[cm[9].astype(str).str.endswith("-EQ")]
-    spot_by_underlying = {str(r[13]): (str(r[9]), float(r[4])) for _, r in cm.iterrows()}
+                      "tick": f["tick"], "expiry": f["expiry"],
+                      "spot": (spot_by_underlying.get(f["underlying"]) or (None, None))[0],
+                      "spot_tick": (spot_by_underlying.get(f["underlying"]) or (None, None))[1]}
+                for fut, f in futures.items()}
     out = {}
     for fut, f in futures.items():
         spot = spot_by_underlying.get(f["underlying"])

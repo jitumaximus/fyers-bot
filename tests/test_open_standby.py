@@ -185,6 +185,12 @@ class StandbyRule(unittest.TestCase):
 
 
 class StopCap(Base):
+    def setUp(self):                    # the minute-12 paper entries (15 Dec 2026: off by default, BO_OPENING_ONLY)
+        super().setUp()
+        saved = config.BO_OPENING_ONLY
+        config.BO_OPENING_ONLY = False
+        self.addCleanup(lambda: setattr(config, "BO_OPENING_ONLY", saved))
+
     def test_kalyankjil_minute12_capped_at_2pct(self):
         lv = strategy.levels("LONG", 688.85, 667.05, 1e9, 1, 0.05, False, 0.0, config.BREAKOUT_MAX_STOP_PCT)
         self.assertEqual((lv["stop"], lv["stop_basis"]), (675.1, "2% cap"))   # 688.85 x 0.98 = 675.073, toward entry

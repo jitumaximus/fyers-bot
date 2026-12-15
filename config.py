@@ -179,6 +179,30 @@ GST_PCT = 0.18                  # GST 18% on (brokerage + exchange charge + SEBI
 ORDERS_PER_TRADE = 2            # entry + exit (the IOC children of one entry count as one order here)
 COST_PER_ROUND_TRIP = float(os.getenv("COST_PER_ROUND_TRIP", "150"))   # old flat charge: only for restating history
 
+# ---------- Equity intraday charges (15 Dec 2026): the NSE alerts' would-be trades on spot (trader.equity_charges) --
+EQ_BROKERAGE_PER_ORDER = 20.0   # Rs 20 per executed order, entry + exit
+EQ_STT_SELL_PCT = 0.00025       # STT 0.025% of the sell side (intraday equity)
+EQ_EXCH_TXN_PCT = 0.0000297     # NSE transaction charge 0.00297% of turnover
+EQ_SEBI_PER_CRORE = 10.0        # SEBI Rs 10 per crore of turnover
+EQ_STAMP_BUY_PCT = 0.00003      # stamp duty 0.003% of the buy side
+EQ_GST_PCT = 0.18               # GST 18% on brokerage + transaction charge + SEBI fee
+
+# ---------- Paper books: opening entries only (15 Dec 2026) ----------
+# 1H BREAKOUT / 1H BREAKDOWN paper-trade ONLY the opening entries: the 09:15:50 OPEN 1M entry and its standby list
+# until OPEN_BO_STANDBY_UNTIL (09:45). After that no new automatic entries (the minute-12 1H setups are alerts only);
+# open trades are managed as always (stops, breakeven, trail, 15:15). The futures 1H ranges are then only built
+# before the open and after the close (for the next morning), not every hour.
+BO_OPENING_ONLY = True
+
+# ---------- NSE alerts on SPOT prices (15 Dec 2026; spot_alerts.py) ----------
+# The four strategies' alert signals are computed on the stocks' cash listings (NSE:<SYMBOL>-EQ) of the F&O universe:
+# hourly 1H candles (ranges + 2H RSI arms), 5m / 15m candles of the armed stocks (divergence), batched quotes for the
+# minute-12 breakout check (the 15m candle's open = a quote snapshot at the candle's start). Entry / stop / target in
+# spot prices. Size: shares so the loss at the stop = SPOT_ALERT_RISK, at most SPOT_ALERT_MAX_VALUE of position value.
+ALERTS_ON_SPOT = True
+SPOT_ALERT_RISK = 2500.0        # 1% of Rs 2.5L
+SPOT_ALERT_MAX_VALUE = 1250000.0   # 5x intraday leverage on Rs 2.5L
+
 # ---------- Retired paper books (15 Dec 2026) ----------
 # No new paper trades in these books; they keep their balance and history (website: retired section) and keep
 # scanning: their signals still go out as manual-trading alerts (ALERTS_*).
