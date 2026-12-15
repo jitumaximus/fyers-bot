@@ -12,7 +12,7 @@ import trader  # noqa: E402
 
 T0 = 1797320000 // 60 * 60       # a minute start
 END = T0 + 3600
-NOFEE = lambda side, e, x, q: 0.0  # noqa: E731
+NOFEE = lambda side, e, x, q, sym=None: 0.0  # noqa: E731
 
 
 def cs(*rows):

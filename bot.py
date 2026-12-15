@@ -10,13 +10,14 @@ from datetime import datetime, time as dtime, timedelta
 
 import alerts
 import config
+import spot_alerts
 import execution
 import strategy
 import fyers_client
 from fyers_client import AuthError, FyersClient, now_ist
 from telegram_bot import Telegram
 import re
-from trader import BOOKS, Trader, charges, label, log_candidate, log_signal
+from trader import BOOKS, Trader, charges, equity_charges, label, log_candidate, log_signal
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s",
                     handlers=[logging.FileHandler(config.DATA_DIR / "bot.log"), logging.StreamHandler()])
@@ -85,6 +86,7 @@ class Bot:
     open_label, open_at = "OPEN 5m", "09:19:30"
     outcomes = None
     last_outcome_pass = 0.0
+    spot = None
 
     def __init__(self):
         self.tg = Telegram()
@@ -112,14 +114,18 @@ class Bot:
         self.no_data_noted = None
         # 15 Dec 2026: manual-trading alerts (alerts.py) and the 1-minute opening entry (config.OPEN_MODE "1m")
         self.alerts = alerts.Alerts(self.tg.send, config.DATA_DIR, "nse", config.ALERTS_SETTINGS, config.ALERTS_TG_MAX,
-                                    short=lambda s: s.replace("NSE:", ""))
+                                    short=lambda s: s.replace("NSE:", "").replace("-EQ", ""))
         self.alert_seen = set()        # (book, symbol, setup key) already alerted
         self.last_alert_track = 0.0
         self.preopen_day = None        # day the pre-open 1H range refresh ran
         # would-be trade of every alert (alerts.Outcomes -> data/alert_outcomes.csv): paper-book exits on 1m candles,
         # forced close 15:15, real charges, the alert's suggested size; NSE fills at the level (paper slippage ~0)
-        self.outcomes = alerts.Outcomes(config.DATA_DIR, lambda side, e, x, q: charges(side, e, x, q)["total_charges"],
-                                        alert_qty, lambda a: alert_day_at(a, 15, 15))
+        # 15 Dec 2026: spot alerts (NSE:<SYMBOL>-EQ) -> equity intraday charges and the shares in "size"
+        self.outcomes = alerts.Outcomes(
+            config.DATA_DIR, lambda side, e, x, q, sym: (equity_charges if spot_alerts.is_spot(sym) else charges)(
+                side, e, x, q)["total_charges"],
+            lambda a: spot_alerts.qty_for_outcome(a, alert_qty), lambda a: alert_day_at(a, 15, 15))
+        self.spot = spot_alerts.SpotScan(self) if config.ALERTS_ON_SPOT else None
         self.last_outcome_pass = 0.0
         self.open_label, self.open_at = "OPEN 5m", "09:19:30"
 
@@ -474,7 +480,7 @@ class Bot:
             rng, p = self.ranges[sym], prices.get(sym) or 0
             book = "1H BREAKOUT" if p > rng["high"] else "1H BREAKDOWN"
             side = "LONG" if book == "1H BREAKOUT" else "SHORT"
-            busy = bool(taken.get(book)) or not self.trader.can_enter(book)
+            busy = bool(taken.get(book)) or not self.trader.can_enter(book) or config.BO_OPENING_ONLY
             if busy and not alerts_on:
                 rank[book] += 1
                 self.candidate(now, book, sym, side, check, rank[book], reason=busy_why(book),
@@ -504,8 +510,9 @@ class Bot:
                                 candle_colour="green" if sig["side"] == "LONG" else "red", range_pct=self.pct(rng["pct"]))
             if alerts_on:
                 self.send_alert(now, book, sym, sig, dict(quotes.get(sym) or {}, lp=ltp), rank[book], rng["to"])
-            if taken.get(book) or not self.trader.can_enter(book):
-                self.candidate(now, book, sym, sig["side"], check, rank[book], reason=busy_why(book), **nums)
+            if taken.get(book) or not self.trader.can_enter(book) or config.BO_OPENING_ONLY:
+                why = "opening entries only (alerts)" if config.BO_OPENING_ONLY else busy_why(book)
+                self.candidate(now, book, sym, sig["side"], check, rank[book], reason=why, **nums)
                 continue
             res = self.try_enter(now, sym, sig, book, sig["detail"] + f" | rank {rank[book]} (strongest break first)")
             self.candidate(now, book, sym, sig["side"], check, rank[book], res, **nums)
@@ -999,8 +1006,14 @@ class Bot:
         if not self.is_market_live(now):
             return
 
-        if self.next_arm_refresh is None or now >= self.next_arm_refresh:
+        # futures 1H ranges / arms: every hour as before, or (BO_OPENING_ONLY, 15 Dec 2026) only for the opening check:
+        # before the open and after the close (the intraday ones fed the minute-12 entries, now alerts on spot)
+        fut_refresh = not config.BO_OPENING_ONLY or not self.ranges or t < config.MARKET_OPEN or \
+            t >= config.MARKET_CLOSE
+        if fut_refresh and (self.next_arm_refresh is None or now >= self.next_arm_refresh):
             self.refresh_arms(now)
+        if self.spot and config.ALERTS_ENABLED:
+            self.spot.step(now)
 
         # 1-lot margins for the 09:19:30 ranking: after the evening refresh (tomorrow's opening ranges), or in the
         # morning before 09:19:15 for any range without a recent one
@@ -1017,11 +1030,11 @@ class Bot:
         b5, b15 = floor_to(now, 5), floor_to(now, 15)
         if b5 != self.last5 and now >= b5 + timedelta(seconds=8):
             self.last5 = b5
-            if in_window and (self.trader.can_enter("2H RSI SHORT") or self.alerts_on()):
+            if in_window and (self.trader.can_enter("2H RSI SHORT") or (self.alerts_on() and not self.spot)):
                 self.check_triggers(now, "SHORT")
         if b15 != self.last15 and now >= b15 + timedelta(seconds=8):
             self.last15 = b15
-            if in_window and (self.trader.can_enter("2H RSI LONG") or self.alerts_on()):
+            if in_window and (self.trader.can_enter("2H RSI LONG") or (self.alerts_on() and not self.spot)):
                 self.check_triggers(now, "LONG")
 
         if config.OPEN_MODE != "1m" and self.open_bo_day != today and t >= config.BREAKOUT_OPEN_CHECK:
@@ -1038,8 +1051,9 @@ class Bot:
         bo_time = b15 + timedelta(minutes=config.BREAKOUT_CHECK_MINUTE)
         if b15 != self.last_bo and bo_time <= now < b15 + timedelta(minutes=15):
             self.last_bo = b15
-            if in_window and (self.trader.can_enter("1H BREAKOUT") or self.trader.can_enter("1H BREAKDOWN")
-                              or self.alerts_on()):
+            paper = not config.BO_OPENING_ONLY and (self.trader.can_enter("1H BREAKOUT") or
+                                                    self.trader.can_enter("1H BREAKDOWN"))
+            if in_window and (paper or (self.alerts_on() and not self.spot)):
                 self.check_breakouts(now, b15)
 
         if t >= config.MARKET_CLOSE and self.summary_sent != today:
