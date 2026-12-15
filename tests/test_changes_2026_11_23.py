@@ -175,9 +175,10 @@ def bar5(o, h, lo, c):
 class OpenCheckInBot(unittest.TestCase):
     def setUp(self):
         # these tests are the 09:19:30 OPEN 5m check (15 Dec 2026: OPEN_MODE "5m"; alerts off, tested separately)
-        saved = config.OPEN_MODE, config.ALERTS_ENABLED
-        config.OPEN_MODE, config.ALERTS_ENABLED = "5m", False
-        self.addCleanup(lambda: (setattr(config, "OPEN_MODE", saved[0]), setattr(config, "ALERTS_ENABLED", saved[1])))
+        saved = config.OPEN_MODE, config.ALERTS_ENABLED, config.STRADDLE_ENABLED
+        config.OPEN_MODE, config.ALERTS_ENABLED, config.STRADDLE_ENABLED = "5m", False, False
+        self.addCleanup(lambda: (setattr(config, "OPEN_MODE", saved[0]), setattr(config, "ALERTS_ENABLED", saved[1]),
+                                 setattr(config, "STRADDLE_ENABLED", saved[2])))
         config.DATA_DIR = Path(tempfile.mkdtemp())
         import trader
         trader.STATE_FILE = config.DATA_DIR / "state.json"

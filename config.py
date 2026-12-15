@@ -203,6 +203,50 @@ ALERTS_ON_SPOT = True
 SPOT_ALERT_RISK = 2500.0        # 1% of Rs 2.5L
 SPOT_ALERT_MAX_VALUE = 1250000.0   # 5x intraday leverage on Rs 2.5L
 
+# ---------- NIFTY STRADDLE paper book (15 Dec 2026; straddle.py) ----------
+# Backtest trading-lab/scripts/nifty_options_combined.py (Dec 2025 - Dec 2026, 1 lot): +Rs 517/trade, 74% win,
+# ~3 trades/week, max DD -9.5%. Own Rs 3L book (data/straddle_state.json), one straddle at a time, flat by 15:15.
+STRADDLE_ENABLED = _bool("STRADDLE_ENABLED", True)
+STRADDLE_CAPITAL = 300000.0
+STRADDLE_INDEX = "NSE:NIFTY50-INDEX"
+STRADDLE_UNDERLYING = "NIFTY"            # symbol master column 13
+STRADDLE_STEP = 50                       # ATM = index price rounded to the nearest 50
+# Rule A: 0 or 1 trading days to the weekly expiry: sell the ATM CE + PE at 09:20 (strike from the 09:15-09:20 5m
+# close), each leg's stop +50% of its fill. Rule B (other days): first completed 5m candle ending 10:00-13:30 with
+# |close - 09:15 open| >= 0.5% of the open and the last 12 candles' high-low <= 0.25% of the close -> ATM straddle at
+# that close, leg stops +30%. Max one straddle a day; whatever is open closes at 15:15.
+STRADDLE_A_MAX_DTE = 1
+STRADDLE_A_TIME = time(9, 20)
+STRADDLE_A_LATEST = time(9, 23)          # a bot that reaches 09:20 later than this skips Rule A (logged)
+STRADDLE_A_STOP = 0.50
+STRADDLE_B_FROM, STRADDLE_B_TO = time(10, 0), time(13, 30)
+STRADDLE_B_MOVE = 0.005
+STRADDLE_B_RANGE = 0.0025
+STRADDLE_B_CANDLES = 12
+STRADDLE_B_STOP = 0.30
+STRADDLE_CLOSE = time(15, 15)
+STRADDLE_CHECK_S = 3                     # leg stops on the option LTP every 3 s
+STRADDLE_NO_PRICE_ALERT_S = 60
+STRADDLE_MAX_DD = 0.20                   # book equity 20% below its start -> close all, pause (/straddleresume)
+STRADDLE_WIDE_SPREAD = 0.02              # spread > 2% of the premium: trade, but flag it
+# options charges (2026): brokerage Rs 20 per executed order, STT 0.15% of the SELL premium turnover, NSE transaction
+# 0.03503% of premium turnover (both sides), SEBI Rs 10 / crore, stamp duty 0.003% of the BUY side, GST 18% on
+# brokerage + transaction + SEBI
+OPT_BROKERAGE_PER_ORDER = 20.0
+OPT_STT_SELL_PCT = 0.0015
+OPT_EXCH_TXN_PCT = 0.0003503
+OPT_SEBI_PER_CRORE = 10.0
+OPT_STAMP_BUY_PCT = 0.00003
+OPT_GST_PCT = 0.18
+# NSE trading holidays (weekdays without trading). 2025-2026: the weekdays missing from the NIFTY index candles in
+# trading-lab/data_nse (exact), + 25 Dec 2026. 2027: ADD the NSE list when it is published (until then only the
+# weekend is known; the symbol master's expiry dates already account for holidays).
+NSE_HOLIDAYS = frozenset([
+    "2025-02-26", "2025-03-14", "2025-03-31", "2025-04-10", "2025-04-14", "2025-04-18", "2025-05-01", "2025-08-15",
+    "2025-08-27", "2025-10-02", "2025-10-22", "2025-11-05", "2025-12-25", "2026-01-15", "2026-01-26", "2026-03-03",
+    "2026-03-26", "2026-03-31", "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-09-14",
+    "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24", "2026-12-25"])
+
 # ---------- Retired paper books (15 Dec 2026) ----------
 # No new paper trades in these books; they keep their balance and history (website: retired section) and keep
 # scanning: their signals still go out as manual-trading alerts (ALERTS_*).

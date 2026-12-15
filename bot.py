@@ -11,6 +11,7 @@ from datetime import datetime, time as dtime, timedelta
 import alerts
 import config
 import spot_alerts
+import straddle
 import execution
 import strategy
 import fyers_client
@@ -87,6 +88,7 @@ class Bot:
     outcomes = None
     last_outcome_pass = 0.0
     spot = None
+    straddle = None
 
     def __init__(self):
         self.tg = Telegram()
@@ -126,6 +128,7 @@ class Bot:
                 side, e, x, q)["total_charges"],
             lambda a: spot_alerts.qty_for_outcome(a, alert_qty), lambda a: alert_day_at(a, 15, 15))
         self.spot = spot_alerts.SpotScan(self) if config.ALERTS_ON_SPOT else None
+        self.straddle = straddle.Straddle(self) if config.STRADDLE_ENABLED else None   # NIFTY STRADDLE (15 Dec 2026)
         self.last_outcome_pass = 0.0
         self.open_label, self.open_at = "OPEN 5m", "09:19:30"
 
@@ -159,6 +162,8 @@ class Bot:
         if self.trader.positions() and time.time() - self.last_poll >= config.POSITION_POLL_SECONDS:
             self.last_poll = time.time()
             self.trader.check_all()
+        if self.straddle:
+            self.straddle.monitor()            # leg stops every 3 s, also during long scans
         if self.alerts:
             self.alerts.flush()
             self.track_alerts()
@@ -170,7 +175,7 @@ class Bot:
         if not self.outcomes or time.time() - self.last_outcome_pass < 300:
             return
         self.last_outcome_pass = time.time()
-        due = self.outcomes.due(list(self.alerts.live.values()))
+        due = [a for a in self.outcomes.due(list(self.alerts.live.values())) if a["strategy"] != straddle.BOOK]
         if not due:
             return
         by = {}
@@ -297,6 +302,10 @@ class Bot:
                 self.next_arm_refresh = None
             elif t == "/login":
                 self.prompt_login()
+            elif t == "/straddle" and self.straddle:
+                self.tg.send(self.straddle.status_text())
+            elif t == "/straddleresume" and self.straddle:
+                self.tg.send(self.straddle.resume())
             elif t.startswith("/alerts"):
                 self.tg.send(alerts.command(config.ALERTS_SETTINGS, t))
             elif t == "/status":
@@ -338,7 +347,7 @@ class Bot:
             elif t == "/exit":
                 self.trader.square_off("MANUAL EXIT")
             else:
-                self.tg.send("Commands: /status /summary /armed /pause /resume /exit /login /alerts [on|off|nse on|nse off]")
+                self.tg.send("Commands: /status /summary /armed /pause /resume /exit /login /alerts [on|off|nse on|nse off] /straddle /straddleresume")
         except Exception as e:
             self.tg.send(f"⚠️ {e}")
 
@@ -1014,6 +1023,8 @@ class Bot:
             self.refresh_arms(now)
         if self.spot and config.ALERTS_ENABLED:
             self.spot.step(now)
+        if self.straddle:
+            self.straddle.step(now)
 
         # 1-lot margins for the 09:19:30 ranking: after the evening refresh (tomorrow's opening ranges), or in the
         # morning before 09:19:15 for any range without a recent one

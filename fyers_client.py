@@ -235,6 +235,20 @@ class FyersClient:
             raise RuntimeError(f"margin error: {resp.get('message')}")
         return float(resp["data"]["total"])
 
+    def margin_basket(self, legs):
+        """SPAN + exposure margin (INR) of several orders together (e.g. a short straddle, with its offset):
+        legs = [(symbol, qty, "LONG" | "SHORT")]. Fyers' span calculator gives the basket total (on expiry day it
+        includes the extra ELM it charges then)."""
+        self.limiter.wait()
+        body = {"data": [{"symbol": s, "qty": int(q), "side": 1 if side == "LONG" else -1, "type": 2,
+                          "productType": "INTRADAY", "limitPrice": 0.0, "stopLoss": 0.0} for s, q, side in legs]}
+        r = requests.post(SPAN_MARGIN_URL, json=body, timeout=15,
+                          headers={"Authorization": f"{config.FYERS_APP_ID}:{self.token}"})
+        resp = self._check(r.json())
+        if resp.get("s") != "ok":
+            raise RuntimeError(f"margin error: {resp.get('message')}")
+        return float(resp["data"]["total"])
+
     # ---------------- orders (live mode only) ----------------
     def place_order(self, symbol, qty, side, order_type, limit_price=0.0, stop_price=0.0, validity="DAY"):
         """side: 1 buy / -1 sell. order_type: 1 limit, 2 market, 3 SL-M. validity: DAY or IOC."""
