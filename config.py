@@ -79,6 +79,23 @@ BREAKOUT_CHECK_MINUTE = 12  # check the forming 15m candle at its 12th minute
 # from TRAIL_START_R. Same books and limits as the minute-12 check. Logged as "OPEN 5m".
 BREAKOUT_OPEN_CHECK = time(9, 19, 30)
 OPEN_BO_MIN_STOP_PCT = 0.003
+# 1-MINUTE OPENING ENTRY (15 Dec 2026), replaces the 09:19:30 check above (OPEN_MODE "1m"; "5m" = the old check):
+# at OPEN_1M_CHECK (09:15:50) the same scan (universe, 1H range rule, move band vs the 09:15 open, ranking, margin /
+# lot checks) on the FIRST 1-MINUTE candle (09:15:00-09:16:00) as it stands: one batched quote call gives every
+# symbol's LTP and day open / high / low (= the first minute's OHL); no per-symbol history calls (a symbol whose quote
+# lacks the OHLC is skipped). The rank-1 candidate per book is entered at once (target: order before 09:16:00, the
+# entry time is logged). Stop = the other end of the first 1m candle (low for longs, high for shorts) -/+ 1 tick,
+# capped at OPEN_1M_MAX_STOP_PCT from the entry; tighter than OPEN_1M_MIN_STOP_PCT -> widened to it (no
+# OPEN_BO_MIN_STOP_PCT). After entry exactly as the opening entries (BE 1R, trail, 15:15, no target). Standby list until
+# OPEN_BO_STANDBY_UNTIL with these levels. Logged "OPEN 1M" / "OPEN 1M STANDBY".
+# UNTESTED: we only have 5m history (no 1m backtest) - review after 2 weeks (29 Dec 2026).
+OPEN_MODE = os.getenv("OPEN_MODE", "1m").strip().lower()
+OPEN_1M_CHECK = time(9, 15, 50)
+OPEN_1M_END = time(9, 16, 0)          # end of the first 1m candle: entries are tried until then, then the standby list
+OPEN_1M_MAX_STOP_PCT = 0.005
+OPEN_1M_MIN_STOP_PCT = 0.0015
+PREOPEN_REFRESH_FROM = time(8, 50)    # a bot started overnight builds its 1H ranges / margins before the open
+MARGIN_PREFETCH_BY_1M = time(9, 15, 30)
 # Move band (25 Nov): at the 09:19:30 check only breaks whose first 5m move (LTP vs the 09:15 open, in the breakout
 # direction) is between these qualify; the rest are skipped and logged in candidates.csv as "outside move band".
 # Among those that qualify the biggest move is taken first (before 25 Nov: the furthest beyond the range first).
@@ -150,8 +167,33 @@ SQUARE_OFF_LIMIT = time(15, 10)  # paper: start limit exits on every open positi
 SQUARE_OFF = time(15, 15)      # close everything, profit or loss
 LOGIN_PROMPT_TIME = time(8, 45)
 
-# ---------- Paper-mode costs (rough estimate per round trip, INR) ----------
-COST_PER_ROUND_TRIP = float(os.getenv("COST_PER_ROUND_TRIP", "150"))
+# ---------- Paper-mode charges (15 Dec 2026: replace the flat COST_PER_ROUND_TRIP of Rs 150) ----------
+# Fyers stock futures, per trade, on the actual fill prices x qty of both legs (trader.charges). Turnover = entry
+# value + exit value; the buy leg is the entry for a long and the exit for a short.
+BROKERAGE_PER_ORDER = 20.0      # Rs 20 per executed order: entry + exit = 2 orders per trade
+STT_SELL_PCT = 0.0005           # STT 0.05% of the SELL-side turnover (futures, Budget 2026 rate)
+EXCH_TXN_PCT = 0.0000173        # NSE exchange transaction charge 0.00173% of turnover (both sides)
+SEBI_PER_CRORE = 10.0           # SEBI turnover fee Rs 10 per crore (1e7) of turnover (both sides)
+STAMP_BUY_PCT = 0.00002         # stamp duty 0.002% of the BUY-side turnover
+GST_PCT = 0.18                  # GST 18% on (brokerage + exchange charge + SEBI fee)
+ORDERS_PER_TRADE = 2            # entry + exit (the IOC children of one entry count as one order here)
+COST_PER_ROUND_TRIP = float(os.getenv("COST_PER_ROUND_TRIP", "150"))   # old flat charge: only for restating history
+
+# ---------- Retired paper books (15 Dec 2026) ----------
+# No new paper trades in these books; they keep their balance and history (website: retired section) and keep
+# scanning: their signals still go out as manual-trading alerts (ALERTS_*).
+RETIRED_BOOKS = ("2H RSI LONG", "2H RSI SHORT")
+
+# ---------- Manual-trading alerts (15 Dec 2026; alerts.py) ----------
+# Every valid normal signal of 1H BREAKOUT / 1H BREAKDOWN (minute-12 check, not the 09:15:50 OPEN 1M entry) and of
+# 2H RSI LONG / 2H RSI SHORT, whether or not the paper book is free or retired. Telegram (grouped per minute, at
+# most ALERTS_TG_MAX listed) + data/alerts.csv (website "Alerts", synced to trading-lab) + data/alerts_status.json.
+ALERTS_ENABLED = True
+ALERT_CAPITAL = 250000.0        # suggested manual size: lots for Rs 2.5L at the book's sizing (margin lots)
+ALERT_VALID_MIN = 15            # valid for 15 min ...
+ALERT_VALID_MOVE_PCT = 0.003    # ... or until the price is 0.3% beyond the entry in the trade direction
+ALERTS_TG_MAX = 8
+ALERTS_SETTINGS = Path.home() / ".bot_alerts.json"   # {"nse": true, "crypto": true}: /alerts on|off (both bots)
 
 # ---------- Plumbing ----------
 API_CALLS_PER_SEC = 2.5

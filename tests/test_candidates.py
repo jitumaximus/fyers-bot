@@ -148,7 +148,7 @@ class OpenCheck(Base):
         self.assertAlmostEqual(float(r["D"]["gap_pct"]), 0.99, places=3)    # range low 101 -> open 100
         # one quote call for the whole check; candle calls only inside try_enter (trend-day check) for the entries
         self.assertEqual([c for c in b.client.calls if c[0] in ("quotes", "history")],
-                         [("quotes", 7), ("history", "G"), ("history", "D")])
+                         [("quotes", 7)])   # 15 Dec 2026: opening entries skip the trend-day history call
 
     def test_quote_without_ohlc_falls_back_to_the_5m_candle(self):
         b = make({"A": {"lp": 101.5}}, {"A": rng(98, 100)})

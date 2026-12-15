@@ -124,7 +124,9 @@ class Exits(unittest.TestCase):
         self.assertEqual((r["exit_type"], r["reason"]), ("limit", "TRAIL STOP (2R)"))
         avg = (100 * 1030 + 40 * 1029.5 + 60 * 1029.2) / 200
         self.assertAlmostEqual(float(r["fut_exit"]), round(avg, 4))
-        self.assertAlmostEqual(float(r["net_pnl"]), round((avg - 1005) * 200 - 150, 2), places=1)
+        ch = __import__("trader").charges("LONG", 1005, avg, 200)
+        self.assertAlmostEqual(float(r["net_pnl"]), round((avg - 1005) * 200 - ch["total_charges"], 2), places=1)
+        self.assertAlmostEqual(float(r["total_charges"]), ch["total_charges"], places=2)   # 15 Dec 2026: per-trade charges
         self.assertTrue(any("Exit: limit," in m for m in self.sent))
 
     def test_trail_limit_goes_market_near_breakeven(self):

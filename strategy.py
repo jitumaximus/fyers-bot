@@ -181,6 +181,11 @@ def trail_stop(side, entry, risk, price, stop, tick):
     return None, None
 
 
+def pct_label(x):
+    """0.02 -> "2%", 0.005 -> "0.5%", 0.0015 -> "0.15%" (stop_basis labels)."""
+    return f"{round(x * 100, 4):g}%"
+
+
 def levels(side, entry, stop_ref, max_loss, qty, tick, trail=False, min_stop_pct=0.0, max_stop_pct=None):
     """Stop = whichever is closer: one tick beyond the candle, or the price where the loss
     reaches max_loss (10% of the account). Target = RISK_REWARD x the chosen stop distance.
@@ -203,8 +208,8 @@ def levels(side, entry, stop_ref, max_loss, qty, tick, trail=False, min_stop_pct
     pct_dist = entry * max_stop_pct if max_stop_pct else float("inf")
     dist = min(candle_dist, cap_dist, pct_dist)
     stop_basis = ("10% capital" if cap_dist < candle_dist and cap_dist <= pct_dist else
-                  f"{max_stop_pct:.0%} cap" if pct_dist < candle_dist else
-                  f"min {min_stop_pct:.1%}" if widened else "candle")
+                  pct_label(max_stop_pct) + " cap" if pct_dist < candle_dist else
+                  "min " + pct_label(min_stop_pct) if widened else "candle")
     if side == "SHORT":
         stop = _round_tick(entry + dist, tick, "down")       # round toward entry so loss stays within the cap
         target = _round_tick(entry - config.RISK_REWARD * dist, tick, "near")
@@ -266,21 +271,24 @@ def breakout_trigger(rng, candle_open, ltp):
     return None
 
 
-def open_breakout_trigger(rng, c5_open, c5_high, c5_low, ltp):
+def open_breakout_trigger(rng, c5_open, c5_high, c5_low, ltp, tf="5m"):
     """09:19:30 opening check (config.BREAKOUT_OPEN_CHECK) on the first 5m candle (09:15-09:20) as it stands.
     Breakout : LTP above the range's body high and the 5m candle green so far -> LONG, stop 1 tick below its low.
     Breakdown: LTP below the range's body low and the 5m candle red so far   -> SHORT, stop 1 tick above its high.
     (levels() adds the tick and the OPEN_BO_MIN_STOP_PCT minimum.)"""
     if not (rng and ltp and c5_open):
         return None
+    # tf "1m" (15 Dec 2026): the 09:15:50 check on the first 1-minute candle -> "OPEN 1M", sig["open_1m"]
     span = f"1H range {rng['low']}-{rng['high']} ({rng['pct'] * 100:.2f}%, bodies)"
-    c5 = f"09:15 5m O {c5_open} H {c5_high} L {c5_low}"
+    tag = "OPEN 1M" if tf == "1m" else "OPEN 5m"
+    c5 = f"09:15 {tf} O {c5_open} H {c5_high} L {c5_low}"
+    flag = {"open_1m": True} if tf == "1m" else {"open_5m": True}
     if ltp > c5_open and ltp > rng["high"]:
-        return {"side": "LONG", "stop_ref": min(c5_low, ltp), "open_5m": True,
-                "detail": f"OPEN 5m BREAKOUT {span}; {c5}, LTP {ltp}; stop below the 5m low"}
+        return dict(flag, side="LONG", stop_ref=min(c5_low, ltp),
+                    detail=f"{tag} BREAKOUT {span}; {c5}, LTP {ltp}; stop below the {tf} low")
     if ltp < c5_open and ltp < rng["low"]:
-        return {"side": "SHORT", "stop_ref": max(c5_high, ltp), "open_5m": True,
-                "detail": f"OPEN 5m BREAKDOWN {span}; {c5}, LTP {ltp}; stop above the 5m high"}
+        return dict(flag, side="SHORT", stop_ref=max(c5_high, ltp),
+                    detail=f"{tag} BREAKDOWN {span}; {c5}, LTP {ltp}; stop above the {tf} high")
     return None
 
 
@@ -295,11 +303,14 @@ def in_move_band(move):
     return move is not None and config.OPEN_BO_MIN_MOVE_PCT <= move <= config.OPEN_BO_MAX_MOVE_PCT
 
 
-def planned_stop_pct(side, ltp, stop_ref, tick, min_stop_pct):
-    """Stop distance (share of the LTP) an OPEN 5m entry at the LTP would get: 1 tick beyond the 5m candle, at least
-    min_stop_pct (the 10%-of-account cap needs the size, so it is left out here)."""
+def planned_stop_pct(side, ltp, stop_ref, tick, min_stop_pct, max_stop_pct=None):
+    """Stop distance (share of the LTP) an opening entry at the LTP would get: 1 tick beyond the opening candle, at
+    least min_stop_pct, at most max_stop_pct (OPEN 1M) (the 10%-of-account cap needs the size: left out here)."""
     stop = stop_ref - tick if side == "LONG" else stop_ref + tick
-    return max(abs(ltp - stop) / ltp, min_stop_pct) if ltp else None
+    if not ltp:
+        return None
+    d = max(abs(ltp - stop) / ltp, min_stop_pct)
+    return min(d, max_stop_pct) if max_stop_pct else d
 
 
 def rank_open(cands):

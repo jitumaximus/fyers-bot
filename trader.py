@@ -67,7 +67,30 @@ TRADE_COLS = ["mode", "strategy", "spot", "future", "side", "qty", "entry_time",
               # 26 Nov 2026: exit_ref / exit_slip_* = vs the best bid (long exit) / ask (short exit) at the exit;
               # exit_trigger_* = the fill vs the stop / target that triggered it (on the future: + the basis when the
               # signal is on the spot), signed, positive = worse; entry_spread = best ask - best bid at entry
-              "exit_trigger", "exit_trigger_slip_pct", "exit_trigger_slip_inr", "entry_spread", "entry_spread_pct"]
+              "exit_trigger", "exit_trigger_slip_pct", "exit_trigger_slip_inr", "entry_spread", "entry_spread_pct",
+              # 15 Dec 2026: honest charges (config BROKERAGE_PER_ORDER ... GST_PCT; costs = total_charges). The *_old
+              # columns keep the values before the restatement (flat Rs 150) for trades closed before it; blank after.
+              "brokerage", "stt", "exch", "sebi", "stamp", "gst", "total_charges", "costs_old", "net_pnl_old",
+              "balance_old"]
+CHARGE_COLS = ("brokerage", "stt", "exch", "sebi", "stamp", "gst", "total_charges")
+
+
+def charges(side, entry, exit_, qty, orders=None):
+    """Fyers stock-futures charges for one trade, on the fill prices x qty of both legs (config rates).
+    LONG: buy = entry, sell = exit; SHORT: sell = entry, buy = exit. Returns {brokerage, stt, exch, sebi, stamp, gst,
+    total_charges} in INR, each rounded to 2 decimals; total = the sum of the rounded parts."""
+    orders = config.ORDERS_PER_TRADE if orders is None else orders
+    ev, xv = abs(entry) * qty, abs(exit_) * qty
+    buy, sell = (ev, xv) if side == "LONG" else (xv, ev)
+    turnover = buy + sell
+    out = {"brokerage": round(config.BROKERAGE_PER_ORDER * orders, 2),
+           "stt": round(config.STT_SELL_PCT * sell, 2),
+           "exch": round(config.EXCH_TXN_PCT * turnover, 2),
+           "sebi": round(config.SEBI_PER_CRORE * turnover / 1e7, 2),
+           "stamp": round(config.STAMP_BUY_PCT * buy, 2)}
+    out["gst"] = round(config.GST_PCT * (out["brokerage"] + out["exch"] + out["sebi"]), 2)
+    out["total_charges"] = round(sum(out.values()), 2)
+    return out
 
 
 def log_signal(ts, symbol, kind, detail, action):
@@ -194,8 +217,13 @@ class Trader:
         bk = self.book(name)
         return bk["balance"] <= bk["day_start_balance"] * (1 - config.DAILY_LOSS_LIMIT_PCT)
 
+    @staticmethod
+    def retired(name):
+        return name in config.RETIRED_BOOKS
+
     def can_enter(self, name):
-        return self.book(name)["position"] is None and not self.state["paused"] and not self.daily_limit_hit(name)
+        return (not self.retired(name) and self.book(name)["position"] is None and not self.state["paused"]
+                and not self.daily_limit_hit(name))
 
     def in_cooldown(self, name, sym, minutes, now):
         """True if this book closed a trade on sym less than `minutes` ago."""
@@ -547,7 +575,8 @@ class Trader:
         p = bk["position"]
         sign = 1 if p["side"] == "LONG" else -1
         gross = (fut_exit - p["fut_entry"]) * p["qty"] * sign
-        cost = config.COST_PER_ROUND_TRIP if self.paper else 0.0  # live: check Fyers contract note
+        ch = charges(p["side"], p["fut_entry"], fut_exit, p["qty"])
+        cost = ch["total_charges"] if self.paper else 0.0  # live: check the Fyers contract note (breakdown logged)
         pnl = gross - cost
         bk["balance"] = round(bk["balance"] + pnl, 2)
         bk["position"] = None
@@ -557,8 +586,8 @@ class Trader:
             TRADES_CSV.rename(TRADES_CSV.with_name("trades_futures_only.csv"))   # old column layout: archive it
         if TRADES_CSV.exists():
             lines = TRADES_CSV.read_text().splitlines(keepends=True)
-            if lines and "entry_spread_pct" not in lines[0]:
-                lines[0] = ",".join(TRADE_COLS) + "\n"     # add the trail / execution columns to the header
+            if lines and lines[0].rstrip("\r\n") != ",".join(TRADE_COLS):
+                lines[0] = ",".join(TRADE_COLS) + "\n"     # add the trail / execution / charges columns to the header
                 TRADES_CSV.write_text("".join(lines))
         new = not TRADES_CSV.exists()
         with TRADES_CSV.open("a", newline="") as f:
@@ -576,12 +605,15 @@ class Trader:
                        + [(ex or {}).get(k, "") for k in
                           ("exit_ref", "exit_avg", "exit_slip_pct", "exit_slip_inr", "exit_children", "exit_estimated",
                            "exit_type", "exit_trigger", "exit_trigger_slip_pct", "exit_trigger_slip_inr")]
-                       + [(p.get("exec") or {}).get(k, "") for k in ("entry_spread", "entry_spread_pct")])
+                       + [(p.get("exec") or {}).get(k, "") for k in ("entry_spread", "entry_spread_pct")]
+                       + [ch[k] for k in CHARGE_COLS] + ["", "", ""])
         emoji = "✅" if pnl > 0 else "❌"
         self.notify(f"{emoji} EXIT {short_name(p['spot'])} [{label(name)}] ({reason})\n"
                     + (f"Future {p['future']} @ {fut_exit}\n" if p["spot"] == p["future"] else
                        f"Spot {spot_exit} | Future {p['future']} @ {fut_exit}\n") +
                     f"{execution.exit_text(ex)}\n"
+                    f"Charges ₹{cost:,.0f} (STT {ch['stt']:,.0f}, brokerage {ch['brokerage']:,.0f}, exch "
+                    f"{ch['exch']:,.0f}, stamp {ch['stamp']:,.0f}, GST {ch['gst']:,.0f}, SEBI {ch['sebi']:,.2f})\n"
                     f"Net P&L ₹{pnl:,.0f} | {label(name)} balance ₹{bk['balance']:,.0f}")
         log.info("EXIT [%s] %s %s (%s) @ %s | %s | net %.0f", name, p["future"], p["side"], reason, fut_exit,
                  execution.exit_text(ex, full=True), pnl)
@@ -614,7 +646,7 @@ class Trader:
             wins = sum(x > 0 for x in pnls)
             pnl = (bk["balance"] - bk["day_start_balance"]) if day else (bk["balance"] - config.STARTING_CAPITAL)
             base = bk["day_start_balance"] if day else config.STARTING_CAPITAL
-            lines.append(f"{label(b)}\n  Trades {len(pnls)} | Wins {wins} | P&L ₹{pnl:,.0f} ({pnl / base * 100:+.1f}%)"
+            lines.append(f"{label(b)}{' (retired: alerts only)' if self.retired(b) else ''}\n  Trades {len(pnls)} | Wins {wins} | P&L ₹{pnl:,.0f} ({pnl / base * 100:+.1f}%)"
                          f"\n  Balance ₹{bk['balance']:,.0f}"
                          + (" | 🛑 limit hit" if day and self.daily_limit_hit(b) else ""))
         total = self.total_balance()
