@@ -9,11 +9,17 @@ An alert is one valid strategy signal, sent whether or not the paper book is fre
   - Telegram: alerts of the same minute go out together (one message per signal; several -> one grouped message,
     at most tg_max listed in the order given by each book's own priority, "+N more on the website").
 Never raises into the caller: an alert problem must not affect trading.
+Confidence (16 Dec 2026, confidence.py): with conf=<market> the alerts of one scan are held until the scan is over
+(flush), then each gets its breadth (other same-strategy, same-side alerts of the scan), the market direction
+(direction() -> "up" / "down"), its score from the live outcomes resolved before it (outcomes() -> rows), and only
+then is written to alerts.csv and sent ("Confidence 68 · exp +0.25R · n=340 (L2)" / "Warming up (n=X)").
 Settings: a small JSON file shared by both bots, {"nse": true, "crypto": true}; /alerts on|off (both) and
 /alerts nse|crypto on|off. Missing file = both on.
 """
 import csv
 import math
+
+import confidence
 import json
 import logging
 import os
@@ -25,8 +31,9 @@ log = logging.getLogger("alerts")
 IST = timezone(timedelta(hours=5, minutes=30))
 ALERT_COLS = ["id", "time", "bot", "strategy", "symbol", "side", "entry", "stop", "target", "stop_pct", "size",
               "size_note", "valid_until", "valid_move_pct", "invalid_above", "invalid_below", "watch_until", "rank",
-              "detail"]
+              "detail"] + confidence.CONF_COLS
 KEEP_S = 48 * 3600
+SCAN_QUIET_S = 8            # conf mode: a scan is over once its minute ends or no alert came for this long
 
 
 def _f(x):
@@ -72,8 +79,12 @@ def command(path, text):
 
 
 class Alerts:
-    def __init__(self, send, data_dir, bot, settings_path, tg_max=8, short=None, site="mintoro.app"):
+    def __init__(self, send, data_dir, bot, settings_path, tg_max=8, short=None, site="mintoro.app", conf=None,
+                 direction=None, outcomes=None):
         self.send, self.bot, self.settings_path = send, bot, str(settings_path)
+        self.direction = direction or (lambda: "")
+        self.outcomes = outcomes or (lambda: [])
+        self.pending = []           # conf mode: alerts of the scan in progress (scored + written at flush)
         self.short = short or (lambda s: s)
         self.csv = os.path.join(str(data_dir), "alerts.csv")
         self.status_file = os.path.join(str(data_dir), "alerts_status.json")
@@ -82,7 +93,14 @@ class Alerts:
         self.lock = threading.Lock()
         self.live = {}          # id -> alert row (floats) for the last KEEP_S
         self.status = {}        # id -> {"status", "updated", "hi", "lo", "hit_at"}
+        self.conf = None
         self._load()
+        if conf:
+            try:
+                self.conf = confidence.Confidence(conf, confidence.read_rows(self.csv))
+            except Exception as e:  # noqa: BLE001
+                log.warning("confidence history: %s", e)
+                self.conf = confidence.Confidence(conf)
 
     # ---------- state ----------
     def _load(self):
@@ -92,6 +110,7 @@ class Alerts:
             self.status = {}
         try:
             cut = time.time() - KEEP_S
+            self._upgrade_header()
             with open(self.csv, newline="") as fh:
                 for r in csv.DictReader(fh):
                     t = datetime.fromisoformat(r["time"]).timestamp()
@@ -101,6 +120,21 @@ class Alerts:
             pass
         except Exception as e:  # noqa: BLE001
             log.warning("alerts.csv load: %s", e)
+
+    def _upgrade_header(self):
+        """An alerts.csv written before new columns were added gets them (empty) so appended rows line up."""
+        with open(self.csv, newline="") as fh:
+            rd = csv.DictReader(fh)
+            if rd.fieldnames == ALERT_COLS:
+                return
+            rows = list(rd)
+        tmp = self.csv + ".tmp"
+        with open(tmp, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=ALERT_COLS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+        os.replace(tmp, self.csv)
+        log.info("alerts.csv: header upgraded (%d rows)", len(rows))
 
     @staticmethod
     def _parse(r):
@@ -127,18 +161,20 @@ class Alerts:
                     if hasattr(row[k], "isoformat"):
                         row[k] = row[k].astimezone(IST).isoformat(timespec="seconds")
                 row = {k: ("" if v is None else v) for k, v in row.items()}
-                new = not os.path.exists(self.csv)
-                with open(self.csv, "a", newline="") as fh:
-                    w = csv.DictWriter(fh, fieldnames=ALERT_COLS, extrasaction="ignore")
-                    if new:
-                        w.writeheader()
-                    w.writerow(row)
+                if self.conf is not None:              # scored with the rest of its scan at flush
+                    if self.pending and row["time"][:16] != self.pending[-1]["time"][:16]:
+                        self._finish_scan()
+                    self.pending.append(row)
+                else:
+                    self._write([row])
                 p = self._parse({k: str(v) for k, v in row.items()})
                 self.live[a["id"]] = p
                 self.status[a["id"]] = {"status": "fresh", "updated": row["time"], "hi": p["entry"], "lo": p["entry"],
                                         "hit_at": None}
                 self._save_status()
-                if self.enabled():
+                if self.conf is not None:
+                    self.q_last = time.time()
+                elif self.enabled():
                     minute = row["time"][:16]
                     if self.queue and minute != self.q_minute:
                         self._flush_locked()
@@ -150,11 +186,52 @@ class Alerts:
             log.warning("alert not recorded: %s", e)
             return None
 
+    def _write(self, rows):
+        new = not os.path.exists(self.csv)
+        with open(self.csv, "a", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=ALERT_COLS, extrasaction="ignore")
+            if new:
+                w.writeheader()
+            w.writerows(rows)
+
+    def _finish_scan(self):
+        """conf mode: breadth, market direction and score for the pending scan; write; queue for Telegram."""
+        rows, self.pending = self.pending, []
+        if not rows:
+            return
+        try:
+            d = self.direction() or ""
+        except Exception as e:  # noqa: BLE001
+            log.warning("alert market direction: %s", e)
+            d = ""
+        try:
+            br = confidence.scan_breadth(rows)
+            outs = list(self.outcomes())
+            for r in rows:
+                r.update(mkt_dir=d, breadth=br[r["id"]])
+                r.update(self.conf.score(r, outs))
+        except Exception as e:  # noqa: BLE001
+            log.warning("alert confidence: %s", e)
+        self._write(rows)
+        for r in rows:
+            p = self.live.get(r["id"])
+            if p is not None:
+                p.update({k: r.get(k, "") for k in confidence.CONF_COLS})
+        if self.enabled():
+            if self.queue and rows[0]["time"][:16] != self.q_minute:
+                self._flush_locked()
+            self.queue += [self.live[r["id"]] for r in rows if r["id"] in self.live]
+            self.q_minute = rows[0]["time"][:16]
+            self._flush_locked()
+
     # ---------- Telegram ----------
     def flush(self, force=False):
         """Send what is queued once its minute is over (or 4 s after the last alert). Call often."""
         try:
             with self.lock:
+                if self.pending and (force or time.time() - self.q_last >= SCAN_QUIET_S or
+                                     datetime.now(IST).isoformat()[:16] != self.pending[-1]["time"][:16]):
+                    self._finish_scan()
                 if self.queue and (force or time.time() - self.q_last >= 4 or
                                    datetime.now(IST).isoformat()[:16] != self.q_minute):
                     self._flush_locked()
@@ -179,10 +256,15 @@ class Alerts:
         tgt = f" · target {fmt_px(a['target'])}" if a.get("target") is not None else " · no target (trail)"
         return f"entry {fmt_px(a['entry'])} · stop {fmt_px(a['stop'])} ({a['stop_pct']}%){tgt}"
 
+    @staticmethod
+    def _conf(a, sep="\n"):
+        c = confidence.label(a)
+        return f"{sep}{c}" if c else ""
+
     def text_one(self, a):
         t = datetime.fromtimestamp(a["time_ts"], IST).strftime("%H:%M:%S")
         return (f"🔔 ALERT {a['strategy']} · {'🟢 LONG' if a['side'] == 'LONG' else '🔴 SHORT'} {self.short(a['symbol'])}\n"
-                f"{t} IST · {self._levels(a)}\n"
+                f"{t} IST · {self._levels(a)}{self._conf(a)}\n"
                 f"Size: {a['size_note']}\n{self._until(a)}")
 
     def text_group(self, q):
@@ -190,7 +272,7 @@ class Alerts:
         lines = [f"🔔 {len(q)} ALERTS {t} IST"]
         for a in q[:self.tg_max]:
             lines.append(f"\n{a['strategy']} · {'🟢 LONG' if a['side'] == 'LONG' else '🔴 SHORT'} {self.short(a['symbol'])}\n"
-                         f"{self._levels(a)}\nSize: {a['size_note']} · {self._until(a)}")
+                         f"{self._levels(a)}{self._conf(a)}\nSize: {a['size_note']} · {self._until(a)}")
         if len(q) > self.tg_max:
             lines.append(f"\n+{len(q) - self.tg_max} more on the website ({self.site})")
         return "\n".join(lines)

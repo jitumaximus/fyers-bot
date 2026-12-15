@@ -115,8 +115,11 @@ class Bot:
         self.last_live_check = 0.0
         self.no_data_noted = None
         # 15 Dec 2026: manual-trading alerts (alerts.py) and the 1-minute opening entry (config.OPEN_MODE "1m")
+        # 16 Dec 2026: confidence score per alert (confidence.py) from the live outcomes resolved before it
         self.alerts = alerts.Alerts(self.tg.send, config.DATA_DIR, "nse", config.ALERTS_SETTINGS, config.ALERTS_TG_MAX,
-                                    short=lambda s: s.replace("NSE:", "").replace("-EQ", ""))
+                                    short=lambda s: s.replace("NSE:", "").replace("-EQ", ""), conf="nse",
+                                    direction=self.nifty_direction, outcomes=lambda: self.outcomes.rows.values())
+        self.nifty_dir = (0.0, "")
         self.alert_seen = set()        # (book, symbol, setup key) already alerted
         self.last_alert_track = 0.0
         self.preopen_day = None        # day the pre-open 1H range refresh ran
@@ -133,6 +136,16 @@ class Bot:
         self.open_label, self.open_at = "OPEN 5m", "09:19:30"
 
     # ---------------- helpers ----------------
+    def nifty_direction(self):
+        """Alert confidence band: NIFTY 50 above / below the day's open ("up" / "down"); one quote, cached 60 s."""
+        if time.time() - self.nifty_dir[0] < 60:
+            return self.nifty_dir[1]
+        v = self.client.quotes([config.CONF_DIRECTION_INDEX]).get(config.CONF_DIRECTION_INDEX) or {}
+        lp, op = float(v.get("lp") or 0), float(v.get("open_price") or 0)
+        d = "" if not (lp and op) else "up" if lp >= op else "down"
+        self.nifty_dir = (time.time(), d)
+        return d
+
     def is_market_live(self, now):
         """No holiday list: the market counts as open once Fyers returns a candle dated today."""
         today = now.date()

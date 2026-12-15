@@ -269,3 +269,6 @@ POSITION_POLL_SECONDS = 3
 ORDER_TAG = "JYBOT"
 DATA_DIR = Path(__file__).parent / "data"
 DATA_DIR.mkdir(exist_ok=True)
+
+# 16 Dec 2026: alert confidence score (confidence.py) - market direction band = this index vs the day's open
+CONF_DIRECTION_INDEX = "NSE:NIFTY50-INDEX"
