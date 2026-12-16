@@ -295,7 +295,9 @@ SNAP_MIN_STOCKS = 100            # no check with fewer prices than this (the bac
 SNAP_MAX_OPEN = 2
 SNAP_STOP = 0.01
 SNAP_HOLD_MIN = 60
-SNAP_MIS_MARGIN = 0.20           # MIS (5x) margin shown for the cash positions (not used for sizing: value = 1x)
+SNAP_LEVERAGE = 2.5              # 16 Dec 2026: position value = 2.5x the book balance (was 1x)...
+SNAP_MAX_EXPOSURE = 5.0          # ...2 open at most, so all open SNAP-BACK positions together never exceed 5x (MIS 5x)
+SNAP_MIS_MARGIN = 0.20           # fallback only: MIS margin as a share of the value when the Fyers margin lookup fails
 # BULL / BEAR FLAG MIDLINE (untested variant of scripts/stock_flag_midentry.py)
 FLAG_POLE = 0.02
 FLAG_RETRACE = 0.5

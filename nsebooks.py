@@ -13,7 +13,10 @@ SNAP-BACK 3% (cash intraday MIS, NSE:<SYM>-EQ; scripts/stock_snapback_spot.py)
   Every 5m candle close from 09:40 to 14:10: 15-min return = close / close 3 candles ago - 1, minus the median of all
   F&O stocks. The "close" is the batched LTP snapshot taken 1-3 s after the candle ends (one quote call per 50 stocks,
   no per-stock candle calls). |relative| >= 3% -> at the NEXT 5m close trade against it (buy a drop, short a spike).
-  Position value = the book balance (1x); at most 2 open (largest |relative| first, the rest skipped); one per stock.
+  Position value = 2.5x the book balance (16 Dec 2026; was 1x), at most 2 open (largest |relative| first, the rest
+  skipped), one per stock; all open positions together never above 5x the balance (MIS 5x). Each entry's MIS margin
+  comes from the Fyers margin API; if the book's free margin (balance - margin of the open positions) can't cover it,
+  the quantity is sized down to what it covers.
   Stop 1% from the fill (LTP); exit at the stop, 60 min after entry, or 15:15.
 BULL FLAG MIDLINE / BEAR FLAG MIDLINE (stock futures, 1 lot; untested variant of scripts/stock_flag_midentry.py)
   1H candles from 09:15 on the future (the 15:15 candle is 15 minutes; candles carry across days). Pole: the close of
@@ -452,20 +455,54 @@ class Books:
             reason = "already in this stock"
         elif not ltp or not info:
             reason = "no price"
-        qty = int(bk["balance"] // ltp) if ltp and not reason else 0
+        qty, margin, mnote = (self.snap_size(sym, side, ltp) if not reason else (0, 0.0, ""))
         if not reason and qty < 1:
-            reason = "balance below 1 share"
+            reason = f"no margin for 1 share ({mnote})"
         if reason:
             sg.update(taken=False, reason=reason)
             log.info("SNAP-BACK %s %s skipped: %s", sym, side, reason)
             return
         setup = (f"{sg['time']} close: 15-min move {sg['ret_pct']:+.2f}%, relative {sg['rel_pct']:+.2f}% -> "
                  f"{'buy the drop' if side == 'LONG' else 'short the spike'} | position {qty} shares ≈ "
-                 f"Rs {qty * ltp:,.0f} (1x the book)")
+                 f"Rs {qty * ltp:,.0f} ({qty * ltp / bk['balance']:.2f}x the book), MIS margin Rs {margin:,.0f} ({mnote})")
         exit_by = min(now + timedelta(minutes=config.SNAP_HOLD_MIN), at(now, config.NB_CLOSE))
-        p = self.open(SNAP, sym, sym, side, qty, 1, info.get("spot_tick") or 0.05, round(qty * ltp * config.SNAP_MIS_MARGIN, 2),
+        p = self.open(SNAP, sym, sym, side, qty, 1, info.get("spot_tick") or 0.05, margin,
                       setup, stop_pct=config.SNAP_STOP, exit_by=exit_by, ltp=ltp)
         sg.update(taken=bool(p), reason="" if p else "no depth", entry=p and p["fut_entry"])
+
+    def snap_margin(self, sym, qty, side, ltp):
+        """(MIS margin in Rs, source) for qty shares: the Fyers margin API, else the 20% MIS estimate."""
+        try:
+            return self.b.client.order_margin(sym, qty, side), "Fyers"
+        except AuthError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.warning("SNAP-BACK margin %s: %s (using %.0f%% of the value)", sym, e, config.SNAP_MIS_MARGIN * 100)
+            return round(qty * ltp * config.SNAP_MIS_MARGIN, 2), f"Fyers margin lookup failed: {config.SNAP_MIS_MARGIN * 100:.0f}% estimate"
+
+    def snap_size(self, sym, side, ltp):
+        """(qty, margin, note): value = 2.5x the balance, capped so the open positions stay <= 5x the balance, then
+        sized down until the MIS margin fits the book's free margin."""
+        bk = self.book(SNAP)
+        bal = bk["balance"]
+        open_val = sum(p["qty"] * p["fut_entry"] for p in bk["positions"])
+        value = max(0.0, min(config.SNAP_LEVERAGE * bal, config.SNAP_MAX_EXPOSURE * bal - open_val))
+        qty = int(value // ltp)
+        free = self.cash(SNAP)
+        if qty < 1:
+            return 0, 0.0, f"exposure cap {config.SNAP_MAX_EXPOSURE:g}x reached"
+        margin, src = self.snap_margin(sym, qty, side, ltp)
+        note = src
+        for _ in range(4):
+            if margin <= free or qty < 1:
+                break
+            qty = int(qty * free / margin * 0.995)
+            note = f"{src}, sized down to the free margin Rs {free:,.0f}"
+            if qty >= 1:
+                margin, _ = self.snap_margin(sym, qty, side, ltp)
+        if qty < 1 or margin > free:
+            return 0, 0.0, f"{src}: needs Rs {margin:,.0f}, free Rs {free:,.0f}"
+        return qty, round(margin, 2), note
 
     # ---------- FLAGS ----------
     def flag_hourly(self, now):

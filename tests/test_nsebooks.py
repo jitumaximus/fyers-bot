@@ -25,6 +25,7 @@ def at(h, m, s=0, day=D):
 class FakeClient:
     def __init__(self):
         self.q, self.depths, self.hist, self.margins, self.calls = {}, {}, {}, {}, []
+        self.eq_margin, self.eq_margin_fail = {}, set()
 
     def quotes(self, syms):
         return {s: self.q[s] for s in syms if s in self.q}
@@ -38,6 +39,12 @@ class FakeClient:
     def margin(self, s, qty, side):
         self.calls.append(("margin", s, qty))
         return self.margins.get(s, 100000.0) * qty / self.lot_of(s)
+
+    def order_margin(self, s, qty, side):                     # cash MIS: 20% of the value (5x) unless set
+        self.calls.append(("order_margin", s, qty))
+        if s in self.eq_margin_fail:
+            raise RuntimeError("margin error: test")
+        return qty * float(self.q[s]["lp"]) * self.eq_margin.get(s, 0.20)
 
     def lot_of(self, s):
         return 500
@@ -253,7 +260,9 @@ class SnapBook(Base):
         self.snap(at(9, 45, 2), moves)
         pos = self.nb.book(N.SNAP)["positions"]
         self.assertEqual([(p["spot"], p["side"]) for p in pos], [("NSE:S1-EQ", "LONG"), ("NSE:S2-EQ", "SHORT")])
-        self.assertEqual(pos[0]["qty"], int(250000 // 96.0))           # 1x the book
+        self.assertEqual(pos[0]["qty"], int(2.5 * 250000 // 96.0))     # 2.5x the book (16 Dec 2026)
+        self.assertEqual(pos[1]["qty"], int(2.5 * 250000 // 104.0))
+        self.assertAlmostEqual(pos[0]["margin"], round(pos[0]["qty"] * 96.0 * 0.20, 2))
         self.assertEqual(pos[0]["stop"], 95.0)                         # 96.00 * 0.99 = 95.04 -> tick down 95.00
         self.assertEqual(self.nb.st["snap"]["signals"][2]["reason"], "2 positions open")
         self.assertEqual(pos[0]["exit_by"][11:16], "10:45")
@@ -270,13 +279,48 @@ class SnapBook(Base):
         self.assertEqual([(r["spot"], r["reason"]) for r in rows],
                          [("NSE:S2-EQ", "STOP"), ("NSE:S1-EQ", "TIME EXIT (60 min)")])
         r = rows[1]
-        ch = T.equity_charges("LONG", 96.0, 97.0, int(250000 // 96.0))
+        ch = T.equity_charges("LONG", 96.0, 97.0, int(2.5 * 250000 // 96.0))
         self.assertEqual(float(r["total_charges"]), ch["total_charges"])
 
     def test_missing_snapshot_no_check(self):
         self.snap(at(9, 40, 2), {"NSE:S1-EQ": 90.0})
         self.assertEqual(self.bot.alerts.rows, [])
 
+
+
+    def _two_signals(self, moves):
+        for t in (at(9, 25, 2), at(9, 30, 2), at(9, 35, 2)):
+            self.snap(t)
+        self.snap(at(9, 40, 2), moves)
+        self.snap(at(9, 45, 2), moves)
+        return self.nb.book(N.SNAP)["positions"]
+
+    def test_sized_down_to_free_margin(self):
+        # 16 Dec 2026: S1 needs 50% MIS margin -> 2.5x the book needs Rs 3.125L > Rs 2.5L free: sized down to fit;
+        # S2 then gets only what is left of the free margin
+        self.bot.client.eq_margin["NSE:S1-EQ"] = 0.50
+        pos = self._two_signals({"NSE:S1-EQ": 96.0, "NSE:S2-EQ": 104.0})
+        self.assertEqual(pos[0]["spot"], "NSE:S1-EQ")
+        self.assertLess(pos[0]["qty"], int(2.5 * 250000 // 96.0))
+        self.assertLessEqual(pos[0]["margin"], 250000)
+        self.assertGreater(pos[0]["qty"] * 96.0, 0.95 * 250000 / 0.50 * 0.99)
+        self.assertLessEqual(sum(p["margin"] for p in pos), 250000)
+        self.assertLessEqual(sum(p["qty"] * p["fut_entry"] for p in pos), 5 * 250000)
+
+    def test_margin_lookup_failure_uses_20pct(self):
+        self.bot.client.eq_margin_fail.add("NSE:S1-EQ")
+        pos = self._two_signals({"NSE:S1-EQ": 96.0})
+        self.assertEqual(pos[0]["qty"], int(2.5 * 250000 // 96.0))
+        self.assertIn("estimate", pos[0]["setup"])
+
+    def test_exposure_never_above_5x(self):
+        # a smaller balance: the 2nd position is capped by 5x the balance minus the 1st position's value
+        self.nb.book(N.SNAP)["balance"] = 100000.0
+        pos = self._two_signals({"NSE:S1-EQ": 96.0, "NSE:S2-EQ": 104.0})
+        self.assertEqual(len(pos), 2)
+        self.assertLessEqual(sum(p["qty"] * p["fut_entry"] for p in pos), 5 * 100000)
+        for p in pos:
+            self.assertLessEqual(p["qty"] * p["fut_entry"], 2.5 * 100000 * 1.001)
 
 class FlagBooks(Base):
     def test_setup_entry_trail_and_next_day_exit(self):

@@ -20,6 +20,7 @@ TOKEN_FILE = config.DATA_DIR / "token.json"
 SYMBOL_MASTER_URL = "https://public.fyers.in/sym_details/NSE_FO.csv"
 CASH_MASTER_URL = "https://public.fyers.in/sym_details/NSE_CM.csv"
 SPAN_MARGIN_URL = "https://api.fyers.in/api/v2/span_margin"
+ORDER_MARGIN_URL = "https://api-t1.fyers.in/api/v3/multiorder/margin"   # any segment, incl. cash MIS
 AUTH_ERROR_CODES = {-8, -15, -16, -17}
 
 
@@ -234,6 +235,20 @@ class FyersClient:
         if resp.get("s") != "ok":
             raise RuntimeError(f"margin error: {resp.get('message')}")
         return float(resp["data"]["total"])
+
+    def order_margin(self, symbol, qty, side):
+        """Margin (INR) Fyers asks for one INTRADAY (MIS) market order: v3 multi-order margin calculator, which also
+        covers cash (NSE:<SYM>-EQ) symbols. Returns data.margin_total (the margin of this order alone)."""
+        self.limiter.wait()
+        body = {"data": [{"symbol": symbol, "qty": int(qty), "side": 1 if side == "LONG" else -1, "type": 2,
+                          "productType": "INTRADAY", "limitPrice": 0.0, "stopLoss": 0.0, "stopPrice": 0.0,
+                          "takeProfit": 0.0}]}
+        r = requests.post(ORDER_MARGIN_URL, json=body, timeout=15,
+                          headers={"Authorization": f"{config.FYERS_APP_ID}:{self.token}"})
+        resp = self._check(r.json())
+        if resp.get("s") != "ok":
+            raise RuntimeError(f"order margin error: {resp.get('message')}")
+        return float(resp["data"]["margin_total"])
 
     def margin_basket(self, legs):
         """SPAN + exposure margin (INR) of several orders together (e.g. a short straddle, with its offset):
