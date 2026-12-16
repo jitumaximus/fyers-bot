@@ -320,7 +320,7 @@ class Bot:
             if "auth_code" in text:
                 self.client.complete_login(text)
                 self.tg.send(f"✅ Logged in. Mode: {'PAPER' if self.trader.paper else '⚠️ LIVE'}. "
-                             f"{len(BOOKS)} strategies × ₹{config.STARTING_CAPITAL:,.0f}, total balance ₹{self.trader.total_balance():,.0f}")
+                             + self.books_line() + f", total balance ₹{self.trader.total_balance():,.0f}")
                 self.next_arm_refresh = None
             elif t == "/login":
                 self.prompt_login()
@@ -348,6 +348,10 @@ class Bot:
                                  f"{bk['day_trades']} trade(s) today\n  {pos}")
                 lines.append(f"\nArmed: {sum(a['side'] == 'SHORT' for a in self.arms.values())} short, "
                              f"{sum(a['side'] == 'LONG' for a in self.arms.values())} long | 1H ranges: {len(self.ranges)}")
+                if self.nb:
+                    lines.append("\n" + self.nb.status_text())
+                if self.straddle:
+                    lines.append("\n" + self.straddle.status_text())
                 self.tg.send("\n".join(lines))
             elif t == "/summary":
                 self.tg.send(f"📊 Results since {self.trader.state['books_since'][:10]} "
@@ -953,10 +957,20 @@ class Bot:
             res["reason"] = f"entry failed: {str(e)[:80]}"
         return res
 
+    def books_line(self):
+        """Login / start message: the live book count (retired alert-only books left out) plus the new books."""
+        live = [b for b in BOOKS if not self.trader.retired(b)]
+        parts = [f"{len(live)} futures books × ₹{config.STARTING_CAPITAL:,.0f}"]
+        if self.nb:
+            parts.append(f"{len(nsebooks.BOOKS)} new NSE books")
+        if self.straddle:
+            parts.append("NIFTY STRADDLE")
+        return " + ".join(parts)
+
     # ---------------- main loop ----------------
     def run(self):
         self.tg.send(f"🤖 Fyers bot started — {'PAPER' if self.trader.paper else '⚠️ LIVE'} mode, "
-                     f"{len(BOOKS)} independent strategies × ₹{config.STARTING_CAPITAL:,.0f}, "
+                     + self.books_line() + ", "
                      + (f"scanning and trading the futures of {config.UNIVERSE} F&O "
                         f"stocks only, index futures excluded (signals on the future's price)."
                         if config.SIGNAL_SOURCE == "FUTURES" else
