@@ -29,8 +29,8 @@ BULL FLAG MIDLINE / BEAR FLAG MIDLINE (stock futures, 1 lot; since 16 Dec 2026 t
   then rechecked from 1m candles at every 14th-minute check.
   Entry at the 14th minute of a 15m candle (09:29, 09:44, ...; before 15:00): flag READY, this candle opened above
   midline - tol, its low so far <= midline + tol and the LTP is between the midline and the upper line (projected to
-  this candle) -> BUY (bear mirrored -> SHORT). Stop: that candle's low - 1 tick (bull) / high + 1 tick (bear), at most
-  2%, at least 0.15%.
+  this candle) -> BUY (bear mirrored -> SHORT). Stop (16 Dec 2026, was the entry candle's low): the channel's lower
+  line (bull) / upper line (bear) projected to the entry candle, - / + 1 tick, at most 2%, at least 0.15% away.
   Trail: a 5m close beyond the channel's upper line (bull) / lower line (bear), projected to that candle, moves the stop
   to the entry fill; after that, each completed 1H candle's low (bull) / high (bear) if better. Exit: stop, or 15:15 of the next trading day. At most 3
   open per book (margin permitting), one per stock.
@@ -658,7 +658,9 @@ class Books:
             s.update(status="cancelled", reason="not in today's universe")
             return
         tick, lot = u["fut_tick"], u["lot"]
-        stop_ref = flag_stop(side, ltp, info["candle_low"], info["candle_high"], tick)
+        # stop beyond the channel: its lower line (bull) / upper line (bear) projected to this candle
+        lo_ref, hi_ref = (s["flag_low"], s["flag_high"]) if s.get("channel") else (info["candle_low"], info["candle_high"])
+        stop_ref = flag_stop(side, ltp, lo_ref, hi_ref, tick)
         bk = self.book(book)
         res = {"taken": False}
         reason = None
@@ -690,7 +692,7 @@ class Books:
         else:
             p = self.open(book, fut, fut, side, lot, lot, tick, margin,
                           f"{detail} | 1 lot, margin Rs {margin:,.0f}", stop_fn=lambda e: flag_stop(
-                              side, e, info["candle_low"], info["candle_high"], tick), exit_by=exit_by, ltp=ltp,
+                              side, e, lo_ref, hi_ref, tick), exit_by=exit_by, ltp=ltp,
                           extra={"flag_high": s["flag_high"], "flag_low": s["flag_low"], "mid": s["mid"],
                                  "channel": s.get("channel"), "flag_start": s.get("flag_start"),
                                  "trail_armed": None})
@@ -703,7 +705,8 @@ class Books:
         res.setdefault("per_lot", margin)
         res.setdefault("lots", 1)
         self.alert(now, book, fut, side, res.get("entry") or ltp, res.get("stop") or stop_ref, res, u, exit_by,
-                   f"{detail}; stop {'low' if side == 'LONG' else 'high'} of the 15m candle "
+                   f"{detail}; stop "
+                   f"{('the channel ' + ('lower' if side == 'LONG' else 'upper') + ' line') if s.get('channel') else ('the 15m candle ' + ('low' if side == 'LONG' else 'high'))} "
                    f"{'-' if side == 'LONG' else '+'} 1 tick (0.15-2%); stop to entry after a 5m close beyond the "
                    f"{'channel' if s.get('channel') else 'flag'}, "
                    f"then hourly; exit 15:15 next trading day")
