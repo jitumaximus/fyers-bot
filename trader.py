@@ -322,12 +322,17 @@ class Trader:
     def write_live_prices(self, q):
         """Latest prices of the open positions' symbols for the website, at most every LIVE_PRICES_EVERY_S seconds.
         Written atomically; any failure is logged and ignored, so it can never affect trading."""
+        if q is not None:                    # q None: a call from nsebooks (its prices are in extra_prices)
+            self._own_prices = dict(q)
         now = time.time()
         if now - getattr(self, "_live_prices_t", 0) < LIVE_PRICES_EVERY_S:
             return
         self._live_prices_t = now
         try:
-            prices = {s: float(v) for s, v in (q or {}).items() if isinstance(v, (int, float)) and v > 0}
+            # 16 Dec 2026: + the four nsebooks books' prices (Bot.nb sets extra_prices)
+            own = getattr(self, "_own_prices", {}) if self.positions() else {}
+            merged = {**own, **(getattr(self, "extra_prices", None) or {})}
+            prices = {s: float(v) for s, v in merged.items() if isinstance(v, (int, float)) and v > 0}
             if not prices:
                 return
             tmp = LIVE_PRICES.with_suffix(".tmp")
