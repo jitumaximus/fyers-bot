@@ -312,7 +312,8 @@ class FlagBooks(Base):
         s = st[0]
         self.assertEqual((s["chan_status"], s["touches"]), ("ready", 2))
         p = self.nb.book(N.BULL)["positions"][0]
-        self.assertEqual((p["qty"], p["fut_entry"], p["stop"]), (500, 1015.5, 1013.9))   # 1014.0 - 1 tick (0.1)
+        # stop: the channel's lower line at this candle (1006.09) - 1 tick, rounded down to the tick
+        self.assertEqual((p["qty"], p["fut_entry"], p["stop"]), (500, 1015.5, 1005.9))
         self.assertEqual(p["exit_by"][:16], "2026-12-17T15:15")
         self.assertIn("15m channel 7 candles", p["setup"])
         self.assertEqual(self.bot.alerts.rows[-1]["strategy"], N.BULL)
