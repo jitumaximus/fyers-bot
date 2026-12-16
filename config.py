@@ -298,10 +298,8 @@ SNAP_HOLD_MIN = 60
 SNAP_LEVERAGE = 2.5              # 16 Dec 2026: position value = 2.5x the book balance (was 1x)...
 SNAP_MAX_EXPOSURE = 5.0          # ...2 open at most, so all open SNAP-BACK positions together never exceed 5x (MIS 5x)
 SNAP_MIS_MARGIN = 0.20           # fallback only: MIS margin as a share of the value when the Fyers margin lookup fails
-# BULL / BEAR FLAG MIDLINE (untested variant of scripts/stock_flag_midentry.py)
-FLAG_POLE = 0.02
-FLAG_RETRACE = 0.5
-FLAG_WINDOW_MIN = 240
+# BULL / BEAR FLAG MIDLINE (15m channel rule, flagchannel.py; trading-lab scripts/stock_flag_channel.py)
+# pole / channel / touch rules live in flagchannel.py (15m channel rule since 16 Dec 2026)
 FLAG_MAX_STOP, FLAG_MIN_STOP = 0.02, 0.0015
 FLAG_MAX_OPEN = 3
 FLAG_LAST_ENTRY = time(15, 0)

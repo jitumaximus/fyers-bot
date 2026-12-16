@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -130,44 +131,6 @@ class Pure(unittest.TestCase):
             out.append({"ts": ts, "open": o, "high": h, "low": l, "close": c})
             ts += timedelta(hours=1)
         return out
-
-    def test_find_flag_bull_and_bear(self):
-        bars = self.hourly([(100, 103, 99.8, 102.5), (102.4, 102.9, 101.8, 102.2), (102.2, 102.8, 101.9, 102.6)])
-        s = N.find_flag(bars, 2)
-        self.assertEqual((s["side"], s["flag_high"], s["flag_low"], s["mid"]), ("LONG", 102.9, 101.8, 102.35))
-        self.assertEqual((s["start"][11:16], s["end"][11:16]), ("12:15", "16:15"))
-        bars[2]["high"] = 103.1                                          # flag above the pole high: no flag
-        self.assertIsNone(N.find_flag(bars, 2))
-        bars = self.hourly([(100, 100.2, 97, 97.5), (97.6, 98.4, 97.2, 98.0), (98.0, 98.3, 97.4, 97.9)])
-        s = N.find_flag(bars, 2)
-        self.assertEqual((s["side"], s["flag_high"], s["flag_low"]), ("SHORT", 98.4, 97.2))
-        bars[1]["high"] = 98.6                                           # retraced more than 50% (98.5): no flag
-        self.assertIsNone(N.find_flag(bars, 2))
-
-    def test_find_flag_pole_over_3_candles_and_across_days(self):
-        y = D - timedelta(days=1)
-        bars = self.hourly([(100, 100.8, 99.9, 100.7), (100.7, 101.4, 100.6, 101.3)], start=at(13, 15, day=y))
-        bars.append({"ts": at(15, 15, day=y), "open": 101.3, "high": 102.3, "low": 101.2, "close": 102.2})  # 3rd
-        bars += self.hourly([(102.0, 102.2, 101.5, 101.9), (101.9, 102.1, 101.4, 101.8)])
-        s = N.find_flag(bars, 4)
-        self.assertEqual((s["side"], s["pole_start"][11:16], s["pole_end"][:10]), ("LONG", "13:15", y.date().isoformat()))
-        self.assertEqual(s["start"][11:16], "11:15")
-
-    def test_flag_entry(self):
-        s = {"side": "LONG", "flag_high": 102.9, "flag_low": 101.8, "mid": 102.35, "start": at(12, 15).isoformat()}
-        m = lambda h, mi, hi, lo: {"ts": at(h, mi), "high": hi, "low": lo}  # noqa: E731
-        cs = [m(12, 16, 102.6, 102.4), m(12, 20, 102.5, 102.3), m(12, 31, 102.45, 102.36)]
-        res, info = N.flag_entry(s, cs, at(12, 44, 3), 102.4)
-        self.assertEqual(res, "wait")                       # dipped earlier, but this candle's low 102.36 > mid
-        cs.append(m(12, 40, 102.4, 102.30))
-        res, info = N.flag_entry(s, cs, at(12, 44, 3), 102.4)
-        self.assertEqual((res, info["candle_low"]), ("enter", 102.3))
-        res, _ = N.flag_entry(s, cs, at(12, 44, 3), 102.3)  # LTP not above the midline
-        self.assertEqual(res, "wait")
-        res, _ = N.flag_entry(s, cs + [m(12, 41, 103.0, 102.5)], at(12, 44, 3), 102.6)
-        self.assertEqual(res, "cancel")                     # traded above the flag high first
-        res, info = N.flag_entry(s, [m(12, 20, 102.3, 102.1)], at(12, 29, 3), 102.4)
-        self.assertEqual((res, info["candle_start"]), ("enter", "12:15"))   # 12:20 is in the 12:15 candle
 
     def test_flag_stop_caps(self):
         self.assertEqual(N.flag_stop("LONG", 100.0, 99.5, 100.2, 0.05), 99.45)     # low - 1 tick
@@ -326,47 +289,97 @@ class FlagBooks(Base):
     def test_setup_entry_trail_and_next_day_exit(self):
         fut = "NSE:S5026DECFUT"
         c = self.bot.client
-        # hourly candles: pole 09:15 (+2.5%), flag 10:15 + 11:15 -> setup at the 12:15 refresh
-        c.hist[(fut, 60)] = [(at(9, 15), 100, 103, 99.8, 102.5), (at(10, 15), 102.4, 102.9, 101.8, 102.2),
-                             (at(11, 15), 102.2, 102.8, 101.9, 102.6)]
+        # 15m candles: pole 09:15-09:30 (980 -> 1030), then a down-sloping channel with 2 midline touches
+        day = [(980, 1012, 979, 1011), (1011, 1031, 1010, 1030), (1029, 1029, 1019, 1022), (1022, 1025, 1017, 1023),
+               (1023, 1026, 1020.4, 1024), (1023, 1024, 1011, 1013), (1013, 1020, 1009, 1018),
+               (1019, 1022, 1016.5, 1020), (1020, 1023, 1015, 1016)]
+        rows = [(at(9, 15) + timedelta(minutes=15 * i), *k) for i, k in enumerate(day)]
+        c.hist[(fut, 15)] = rows[:8]                                   # 09:15 .. 11:00 complete at the 11:15 refresh
         self.nb.flag_queue_for = None
         self.bot.universe = {fut: self.bot.universe[fut]}
-        self.nb.step(at(12, 15, 21))
+        self.nb.step(at(11, 15, 21))
         st = [s for s in self.nb.st["setups"] if s["symbol"] == fut]
-        self.assertEqual((len(st), st[0]["book"], st[0]["mid"]), (1, N.BULL, 102.35))
-        # 12:29 check: no dip yet; 12:44: the 12:30 candle dips to 102.3, LTP 102.4 -> BUY
-        c.q[fut] = {"lp": 102.5}
-        c.hist[(fut, 1)] = [(at(12, 16), 102.6, 102.7, 102.4, 102.5)]
-        self.nb.step(at(12, 29, 3))
-        self.assertEqual(self.nb.book(N.BULL)["positions"], [])
-        c.hist[(fut, 1)] += [(at(12, 35), 102.4, 102.45, 102.3, 102.4)]
-        c.q[fut] = {"lp": 102.4}
-        c.depths[fut] = {"bids": [(102.35, 5000)], "asks": [(102.4, 5000)]}
+        self.assertEqual((len(st), st[0]["book"], st[0]["status"], st[0]["pole_end"][11:16]),
+                         (1, N.BULL, "watching", "09:30"))
+        # 11:44 check: the 11:15 candle completed the flag (ready, 2 touches); the 11:30 candle opened above the
+        # midline (~1014.1), dipped to 1014.0 and the LTP 1015.5 is back above it -> BUY
+        c.hist[(fut, 1)] = rows + [(at(11, 31), 1016, 1016.5, 1014.0, 1015.6)]
+        c.q[fut] = {"lp": 1015.5}
+        c.depths[fut] = {"bids": [(1015.4, 5000)], "asks": [(1015.5, 5000)]}
         c.margins[fut] = 120000.0
-        self.nb.step(at(12, 44, 3))
+        with mock.patch.object(N, "now_ist", return_value=at(11, 44, 3)):      # entry_time = the bot's clock
+            self.nb.step(at(11, 44, 3))
+        s = st[0]
+        self.assertEqual((s["chan_status"], s["touches"]), ("ready", 2))
         p = self.nb.book(N.BULL)["positions"][0]
-        self.assertEqual((p["qty"], p["fut_entry"], p["stop"]), (500, 102.4, 102.2))   # 102.3 - 1 tick (0.1)
+        self.assertEqual((p["qty"], p["fut_entry"], p["stop"]), (500, 1015.5, 1013.9))   # 1014.0 - 1 tick (0.1)
         self.assertEqual(p["exit_by"][:16], "2026-12-17T15:15")
+        self.assertIn("15m channel 7 candles", p["setup"])
         self.assertEqual(self.bot.alerts.rows[-1]["strategy"], N.BULL)
-        self.assertEqual(self.bot.alerts.rows[-1]["watch_until"].isoformat()[:16], "2026-12-17T15:15")
-        # 5m close above the flag high -> stop to entry; the next hourly low 102.7 -> stop 102.7
-        c.hist[(fut, 5)] = [(at(12, 45), 102.4, 102.8, 102.4, 102.7), (at(12, 50), 102.7, 103.1, 102.7, 103.0)]
-        self.nb.step(at(12, 55, 9))
-        self.assertEqual((p["stop"], p["trail_armed"][11:16]), (102.4, "12:55"))
-        c.hist[(fut, 60)].append((at(12, 15), 102.6, 103.4, 102.7, 103.3))
-        self.nb.step(at(13, 15, 21))
+        # 5m close above the channel's upper line (~1021.2 at the 11:45 candle) -> stop to entry
+        c.hist[(fut, 5)] = [(at(11, 45), 1016, 1022.5, 1016, 1022.0)]
+        self.nb.step(at(11, 50, 9))
+        self.assertEqual((p["stop"], p["trail_armed"][11:16]), (1015.5, "11:50"))
+        # the 12:15-13:15 hour completes with a low of 1018 -> stop 1018 at the 13:15 refresh
+        c.hist[(fut, 15)] = rows + [(at(11, 30), 1016, 1022, 1014, 1021), (at(11, 45), 1021, 1024, 1019, 1023),
+                                    (at(12, 0), 1023, 1025, 1020, 1024), (at(12, 15), 1024, 1027, 1018, 1026),
+                                    (at(12, 30), 1026, 1028, 1022, 1027), (at(12, 45), 1027, 1029, 1024, 1028),
+                                    (at(13, 0), 1028, 1030, 1025, 1029)]
         self.nb.flag_queue_for = None
-        self.assertEqual(p["stop"], 102.7)
+        self.nb.step(at(13, 15, 21))
+        self.assertEqual(p["stop"], 1018)
+        self.assertEqual(len([x for x in self.nb.st["setups"] if x["symbol"] == fut]), 1)   # same pole: no new setup
         # not closed at 15:15 today; closed 15:15 next day
-        c.q[fut] = {"lp": 104.0}
-        c.depths[fut] = {"bids": [(104.0, 5000)], "asks": [(104.1, 5000)]}
+        c.q[fut] = {"lp": 1031.0}
+        c.depths[fut] = {"bids": [(1031.0, 5000)], "asks": [(1031.1, 5000)]}
         self.nb.last_check = 0
         self.nb.tick(at(15, 15, 5))
         self.assertEqual(len(self.nb.book(N.BULL)["positions"]), 1)
         self.nb.last_check = 0
         self.nb.tick(at(15, 15, 5, day=D + timedelta(days=1)))
-        rows = self.trades()
-        self.assertEqual([(r["strategy"], r["reason"]) for r in rows], [(N.BULL, "15:15 SQUARE-OFF")])
+        rows_ = self.trades()
+        self.assertEqual([(r["strategy"], r["reason"]) for r in rows_], [(N.BULL, "15:15 SQUARE-OFF")])
+
+    def test_dead_flag_is_cancelled(self):
+        fut = "NSE:S5026DECFUT"
+        c = self.bot.client
+        day = [(980, 1012, 979, 1011), (1011, 1031, 1010, 1030), (1029, 1029, 1019, 1022), (1022, 1025, 1017, 1023),
+               (1023, 1026, 1020.4, 1024), (1023, 1024, 1011, 1013), (1013, 1020, 1009, 1018)]
+        rows = [(at(9, 15) + timedelta(minutes=15 * i), *k) for i, k in enumerate(day)]
+        c.hist[(fut, 15)] = rows
+        self.nb.flag_queue_for = None
+        self.bot.universe = {fut: self.bot.universe[fut]}
+        self.nb.step(at(11, 15, 21))
+        s = [x for x in self.nb.st["setups"] if x["symbol"] == fut][0]
+        # 11:00 candle closes far above the channel -> cancelled at the next check
+        c.hist[(fut, 1)] = rows + [(at(11, 0), 1018, 1030, 1017, 1029.9), (at(11, 16), 1029, 1030, 1028, 1029)]
+        c.q[fut] = {"lp": 1029}
+        self.nb.step(at(11, 29, 3))
+        self.assertEqual(s["status"], "cancelled")
+        self.assertIn("above the channel", s["reason"])
+
+    def test_old_hourly_setup_is_retired(self):
+        s = {"book": N.BULL, "side": "LONG", "symbol": "NSE:S1026DECFUT", "status": "watching", "flag_high": 1,
+             "flag_low": 0, "mid": 0.5, "start": at(10, 15).isoformat(), "end": at(16, 15).isoformat()}
+        self.nb.st["setups"].append(s)
+        self.bot.client.q["NSE:S1026DECFUT"] = {"lp": 1}
+        self.nb.step(at(11, 29, 3))
+        self.assertEqual((s["status"], s["reason"]), ("cancelled", "replaced by the 15m channel rule"))
+
+    def test_manual_close_request(self):
+        fut = "NSE:S5026DECFUT"
+        self.nb.book(N.BEAR)["positions"] = [{"spot": fut, "future": fut, "strategy": N.BEAR, "side": "SHORT",
+                                              "qty": 500, "lot": 500, "tick": 0.1, "fut_entry": 100.0, "stop": 101.0,
+                                              "initial_stop": 101.0, "stop_basis": "1%", "entry_time": at(10, 0).isoformat(),
+                                              "exit_by": None, "setup": "x", "margin": 1}]
+        self.bot.client.q[fut] = {"lp": 99.5}
+        self.bot.client.depths[fut] = {"bids": [(99.4, 5000)], "asks": [(99.5, 5000)]}
+        (config.DATA_DIR / "nsebooks_close.json").write_text('{"all": "MANUAL CLOSE (channel deploy)"}')
+        self.nb.last_check = 0
+        self.nb.tick(at(14, 20, 0))
+        self.assertEqual(self.nb.book(N.BEAR)["positions"], [])
+        self.assertEqual([(r["strategy"], r["reason"]) for r in self.trades()], [(N.BEAR, "MANUAL CLOSE (channel deploy)")])
+        self.assertFalse((config.DATA_DIR / "nsebooks_close.json").exists())
 
     def test_book_limits(self):
         bk = self.nb.book(N.BEAR)
