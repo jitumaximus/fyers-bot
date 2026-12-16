@@ -18,17 +18,21 @@ SNAP-BACK 3% (cash intraday MIS, NSE:<SYM>-EQ; scripts/stock_snapback_spot.py)
   comes from the Fyers margin API; if the book's free margin (balance - margin of the open positions) can't cover it,
   the quantity is sized down to what it covers.
   Stop 1% from the fill (LTP); exit at the stop, 60 min after entry, or 15:15.
-BULL FLAG MIDLINE / BEAR FLAG MIDLINE (stock futures, 1 lot; untested variant of scripts/stock_flag_midentry.py)
-  1H candles from 09:15 on the future (the 15:15 candle is 15 minutes; candles carry across days). Pole: the close of
-  hourly candle P vs the open of the candle that starts the 1-3 candle run ending at P (the shortest run that moves
-  >= 2%, as in the backtest). Flag: the next 2 completed candles stay below the pole's highest high and above
-  top - 50% of the pole height (bull; bear mirrored). Midline = (flag high + flag low) / 2. Window: the 4 hours after
-  the flag's 2nd candle; cancelled if price trades beyond the flag high (bull) / low (bear) first.
-  Entry at the 14th minute of a 15m candle (09:29, 09:44, ...; before 15:00): price has traded below (bull) / above
-  (bear) the midline since the flag formed, this 15m candle's low so far <= midline (bull) and LTP above it -> BUY
-  (bear mirrored -> SHORT). Stop: that candle's low - 1 tick (bull) / high + 1 tick (bear), at most 2%, at least 0.15%.
-  Trail: a 5m close beyond the flag high (bull) / low (bear) moves the stop to the entry fill; after that, each
-  completed 1H candle's low (bull) / high (bear) if better. Exit: stop, or 15:15 of the next trading day. At most 3
+BULL FLAG MIDLINE / BEAR FLAG MIDLINE (stock futures, 1 lot; since 16 Dec 2026 the 15m CHANNEL rule, flagchannel.py;
+  trading-lab scripts/stock_flag_channel.py)
+  Today's 15m candles of the future (09:15-based; pole and flag in the same session). Pole: >= 2% in 1-12 candles.
+  Flag: 4-16 candles after the pole's top inside 50% of the pole, fitted with a parallel channel (least-squares line
+  through the candle midpoints, shifted to the highest high / lowest low), sloping down or flat (bull) / up or flat
+  (bear). Midline = halfway between the lines. READY after >= 2 separate touch-and-bounces of the midline (tolerance
+  10% of the channel width). Dead on a close beyond the channel (by more than the tolerance), past the top or the 50%
+  level, or after 16 flag candles. Found at the hourly refresh (one 15m history call per future, 10:15 ... 15:15);
+  then rechecked from 1m candles at every 14th-minute check.
+  Entry at the 14th minute of a 15m candle (09:29, 09:44, ...; before 15:00): flag READY, this candle opened above
+  midline - tol, its low so far <= midline + tol and the LTP is between the midline and the upper line (projected to
+  this candle) -> BUY (bear mirrored -> SHORT). Stop: that candle's low - 1 tick (bull) / high + 1 tick (bear), at most
+  2%, at least 0.15%.
+  Trail: a 5m close beyond the channel's upper line (bull) / lower line (bear), projected to that candle, moves the stop
+  to the entry fill; after that, each completed 1H candle's low (bull) / high (bear) if better. Exit: stop, or 15:15 of the next trading day. At most 3
   open per book (margin permitting), one per stock.
 State: data/nsebooks_state.json (balances, open positions, today's signals and flag setups; read by mintoro-api)."""
 import csv
@@ -41,6 +45,7 @@ import time
 from datetime import datetime, timedelta
 
 import config
+import flagchannel as FC
 import straddle
 import trader as T
 from fyers_client import AuthError, now_ist
@@ -115,43 +120,6 @@ def bar_end(ts):
     return ts + timedelta(minutes=15 if (ts.hour, ts.minute) == (15, 15) else 60)
 
 
-def find_flag(bars, k, pole=None, retrace=None):
-    """bars: completed hourly candles in time order [{"ts","open","high","low","close"}]; k: the flag's 2nd candle.
-    Pole = the 1-3 candles ending at k-2 (the shortest run moving >= pole, as the backtest); flag = candles k-1, k.
-    Returns the setup dict or None."""
-    pole = config.FLAG_POLE if pole is None else pole
-    retrace = config.FLAG_RETRACE if retrace is None else retrace
-    pe = k - 2
-    if pe < 0 or k >= len(bars):
-        return None
-    for plen in (1, 2, 3):
-        ps = pe - plen + 1
-        if ps < 0:
-            continue
-        mv = bars[pe]["close"] / bars[ps]["open"] - 1
-        if abs(mv) < pole:
-            continue
-        side = "LONG" if mv > 0 else "SHORT"
-        run = bars[ps:pe + 1]
-        top = max(b["high"] for b in run) if side == "LONG" else min(b["low"] for b in run)
-        height = abs(top - bars[ps]["open"])
-        fl = bars[k - 1:k + 1]
-        fh, flo = max(b["high"] for b in fl), min(b["low"] for b in fl)
-        if side == "LONG" and not (fh <= top and flo >= top - retrace * height):
-            return None
-        if side == "SHORT" and not (flo >= top and fh <= top + retrace * height):
-            return None
-        if fh - flo <= 0:
-            return None
-        start = bar_end(bars[k]["ts"])
-        return {"side": side, "pole_start": bars[ps]["ts"].isoformat(), "pole_end": bars[pe]["ts"].isoformat(),
-                "pole_pct": round(mv * 100, 2), "pole_top": top, "pole_height": round(height, 4),
-                "flag_high": fh, "flag_low": flo, "mid": round((fh + flo) / 2, 4),
-                "flag_end": bars[k]["ts"].isoformat(), "start": start.isoformat(),
-                "end": (start + timedelta(minutes=config.FLAG_WINDOW_MIN)).isoformat()}
-    return None
-
-
 def is_check_minute(now):
     """The 14th minute of a 09:15-based 15m candle (09:29, 09:44, 09:59, ...)."""
     return (now.hour * 60 + now.minute - 555) % 15 == 14
@@ -162,28 +130,70 @@ def candle15_start(now):
     return (now - timedelta(minutes=m)).replace(second=0, microsecond=0)
 
 
-def flag_entry(setup, candles_1m, now, ltp):
-    """At a 14th-minute check: ("cancel" | "enter" | "wait", info). candles_1m: today's 1m candles of the future
-    [{"ts","high","low"}] (the forming one may be included); ltp: the price now."""
-    long_ = setup["side"] == "LONG"
-    start = datetime.fromisoformat(setup["start"])
-    cs = [c for c in candles_1m if c["ts"] >= start and c["ts"] <= now]
-    fh, flo, mid = setup["flag_high"], setup["flag_low"], setup["mid"]
-    hi = max([c["high"] for c in cs] + [ltp])
-    lo = min([c["low"] for c in cs] + [ltp])
-    if (long_ and hi > fh) or (not long_ and lo < flo):
-        return "cancel", {"beyond": hi if long_ else lo}
-    dipped = (lo < mid) if long_ else (hi > mid)
-    c0 = candle15_start(now)
-    cur = [c for c in cs if c["ts"] >= c0]
-    clo = min([c["low"] for c in cur] + [ltp])
-    chi = max([c["high"] for c in cur] + [ltp])
-    info = {"candle_start": c0.strftime("%H:%M"), "candle_low": clo, "candle_high": chi, "ltp": ltp, "dipped": dipped}
-    if long_ and dipped and clo <= mid < ltp:
-        return "enter", info
-    if not long_ and dipped and chi >= mid > ltp:
-        return "enter", info
-    return "wait", info
+def candles15(rows, now):
+    """Today's 1m or 15m rows [{"ts","open","high","low","close"}] -> (completed 15m candles, the forming one or None),
+    09:15-based. A candle is completed when it ends at or before now."""
+    out = {}
+    for r in sorted(rows, key=lambda r: r["ts"]):
+        if r["ts"] > now:
+            continue
+        st = candle15_start(r["ts"])
+        c = out.get(st)
+        if c is None:
+            out[st] = {"ts": st, "open": r["open"], "high": r["high"], "low": r["low"], "close": r["close"]}
+        else:
+            c.update(high=max(c["high"], r["high"]), low=min(c["low"], r["low"]), close=r["close"])
+    done = [out[k] for k in sorted(out) if k + timedelta(minutes=15) <= now]
+    cur = out.get(candle15_start(now))
+    return done, cur
+
+
+def to_hourly(c15):
+    """Completed 15m candles -> 09:15-based hourly candles (only the hours whose 15m candles are all there or the
+    15:15 one)."""
+    out = {}
+    for c in c15:
+        m = (c["ts"].hour * 60 + c["ts"].minute - 555) % 60
+        st = c["ts"] - timedelta(minutes=m)
+        h = out.setdefault(st, {"ts": st, "open": c["open"], "high": c["high"], "low": c["low"], "close": c["close"],
+                                "n": 0})
+        h.update(high=max(h["high"], c["high"]), low=min(h["low"], c["low"]), close=c["close"], n=h["n"] + 1)
+    return [out[k] for k in sorted(out) if out[k]["n"] == 4 or (k.hour, k.minute) == (15, 15)]
+
+
+def chan_x(flag_start, ts):
+    """Channel x of the 15m candle holding ts (x = 0 is the flag's first candle; a later day counts from the flag
+    day's last candle, 15:15)."""
+    fs = datetime.fromisoformat(flag_start) if isinstance(flag_start, str) else flag_start
+    t = candle15_start(ts)
+    if t.date() != fs.date():
+        t = fs.replace(hour=15, minute=15)
+    return int(round((t - fs).total_seconds() / 900))
+
+
+def setup_record(s, done):
+    """flagchannel.find() result on the completed 15m candles `done` -> the stored setup fields. flag_high / flag_low /
+    mid are the channel lines projected to the next candle (before the channel exists: the flag's range so far)."""
+    pe = done[s["pole_end"]]["ts"]
+    fs = pe + timedelta(minutes=15)
+    flag = done[s["pole_end"] + 1:]
+    nx = s.get("next")
+    if nx:
+        hi, lo, mid = nx["upper"], nx["lower"], nx["mid"]
+    elif flag:
+        hi, lo = max(c["high"] for c in flag), min(c["low"] for c in flag)
+        mid = (hi + lo) / 2
+    else:
+        hi = lo = mid = s["top"]
+    r2 = lambda v: round(v, 2)  # noqa: E731
+    return {"side": s["side"], "pole_start": done[s["pole_start"]]["ts"].isoformat(), "pole_end": pe.isoformat(),
+            "pole_pct": s["pole_pct"], "top": s["top"], "inval": r2(s["inval"]), "flag_start": fs.isoformat(),
+            "flag_n": s["flag_n"], "touches": s["touches"], "chan_status": s["status"], "chan_reason": s["reason"],
+            "slope": r2(s["slope"]) if s.get("slope") is not None else None,
+            "channel": {k: round(v, 6) for k, v in s["channel"].items()} if s.get("channel") else None,
+            "tol": round(s["tol"], 4) if s.get("tol") is not None else None,
+            "flag_high": r2(hi), "flag_low": r2(lo), "mid": r2(mid),
+            "start": fs.isoformat(), "end": (fs + timedelta(minutes=15 * (FC.MAX_FLAG + 1))).isoformat()}
 
 
 def flag_stop(side, entry, candle_low, candle_high, tick):
@@ -531,44 +541,52 @@ class Books:
         chunk, self.flag_queue = self.flag_queue[:config.FLAG_CHUNK], self.flag_queue[config.FLAG_CHUNK:]
         for fut in chunk:
             try:
-                bars = self.hourly(fut, now)
+                done, _ = candles15(self.today_rows(fut, 15, now), now)
             except AuthError:
                 raise
             except Exception as e:  # noqa: BLE001
-                log.warning("flag 1H %s: %s", fut, e)
+                log.warning("flag 15m %s: %s", fut, e)
                 continue
-            self.flag_trail_hourly(fut, bars)
-            if not bars or bar_end(bars[-1]["ts"]) != hour_end:
-                continue
-            s = find_flag(bars, len(bars) - 1)
-            if s and datetime.fromisoformat(s["end"]) > now:
-                self.add_setup(now, fut, s)
+            self.flag_trail_hourly(fut, to_hourly(done))
+            s = FC.find(done)
+            if s and s["status"] in ("forming", "ready"):
+                self.add_setup(now, fut, s, done)
         if not self.flag_queue:
             log.info("FLAGS %s: %d futures checked in %.0f s, %d new setup(s); %d watching", hour_end.strftime("%H:%M"),
                      len(self.fno()), time.time() - self.flag_t0, self.flag_found,
                      sum(x["status"] == "watching" for x in self.st["setups"]))
             self.save()
 
-    def hourly(self, fut, now):
-        df = self.b.client.history(fut, 60, days=6)
+    def today_rows(self, fut, tf, now):
+        """Today's candles of the future at tf minutes: [{"ts","open","high","low","close"}] (a repeated candle once)."""
+        df = self.b.client.history(fut, tf, days=1)
         out = {}
-        for r in df.itertuples():                      # keyed by start time: a repeated candle counts once
+        for r in df.itertuples():
             ts = r.ts.to_pydatetime()
-            if bar_end(ts) <= now:
+            if ts.date() == now.date():
                 out[ts] = {"ts": ts, "open": float(r.open), "high": float(r.high), "low": float(r.low),
                            "close": float(r.close)}
         return [out[k] for k in sorted(out)]
 
-    def add_setup(self, now, fut, s):
+    def add_setup(self, now, fut, s, done):
+        """Watch a 15m flag (forming or ready). One setup per pole: a pole already seen (in any status) is skipped; a
+        newer pole replaces the one being watched."""
         book = FLAG_BOOK[s["side"]]
-        if any(x["symbol"] == fut and x["book"] == book and x["status"] == "watching" for x in self.st["setups"]):
-            return
-        s.update(symbol=fut, book=book, status="watching", found=now.isoformat(timespec="seconds"), reason="")
-        self.st["setups"].append(s)
+        rec = setup_record(s, done)
+        for x in self.st["setups"]:
+            if x["symbol"] != fut or x["book"] != book:
+                continue
+            if x.get("pole_end") == rec["pole_end"]:
+                return
+            if x["status"] == "watching":
+                x.update(status="cancelled", reason="a newer pole replaced it")
+        rec.update(symbol=fut, book=book, status="watching", found=now.isoformat(timespec="seconds"), reason="")
+        self.st["setups"].append(rec)
         self.flag_found += 1
-        log.info("%s setup %s: pole %+.2f%% (%s..%s), flag %s-%s, midline %s, window %s-%s", book, fut, s["pole_pct"],
-                 s["pole_start"][11:16], s["pole_end"][11:16], s["flag_low"], s["flag_high"], s["mid"],
-                 s["start"][11:16], s["end"][11:16])
+        log.info("%s setup %s: pole %+.2f%% (%s..%s), 15m flag %d candle(s), %s%s, channel %s / %s / %s, %d midline "
+                 "touch(es)", book, fut, rec["pole_pct"], rec["pole_start"][11:16], rec["pole_end"][11:16],
+                 rec["flag_n"], rec["chan_status"], f" ({rec['chan_reason']})" if rec["chan_reason"] else "",
+                 rec["flag_high"], rec["mid"], rec["flag_low"], rec["touches"])
 
     def flag_entries(self, now):
         key = now.replace(second=0, microsecond=0)
@@ -592,27 +610,45 @@ class Books:
             self.save()
             return
         px = self.b.client.ltp(sorted({s["symbol"] for s in live}))
+        newer = []
         for s in live:
             fut, ltp = s["symbol"], px.get(s["symbol"])
+            if "flag_start" not in s:                         # an hourly-rule setup from before 16 Dec 2026
+                s.update(status="cancelled", reason="replaced by the 15m channel rule")
+                continue
             if not ltp:
                 continue
             try:
-                df = self.b.client.history(fut, 1, days=1)
+                done, cur = candles15(self.today_rows(fut, 1, now), now)
             except AuthError:
                 raise
             except Exception as e:  # noqa: BLE001
                 log.warning("flag 1m %s: %s", fut, e)
                 continue
-            cs = [{"ts": r.ts.to_pydatetime(), "high": float(r.high), "low": float(r.low)} for r in df.itertuples()]
-            res, info = flag_entry(s, cs, now, ltp)
-            s["last_check"] = {"time": now.strftime("%H:%M:%S"), **{k: v for k, v in info.items()
-                                                                     if k in ("ltp", "candle_low", "candle_high", "dipped")}}
-            if res == "cancel":
-                s.update(status="cancelled", reason=f"traded beyond the flag {'high' if s['side'] == 'LONG' else 'low'} "
-                                                    f"({info['beyond']}) before an entry")
+            f = FC.find(done)
+            same = f is not None and done[f["pole_end"]]["ts"].isoformat() == s["pole_end"] \
+                and FLAG_BOOK[f["side"]] == s["book"]
+            if not same:
+                s.update(status="cancelled", reason="a newer pole replaced it" if f else "the pole / flag is gone")
                 log.info("%s %s cancelled: %s", s["book"], fut, s["reason"])
-            elif res == "enter":
-                self.flag_enter(now, s, ltp, info)
+                if f and f["status"] in ("forming", "ready"):
+                    newer.append((fut, f, done))
+                continue
+            s.update({k: v for k, v in setup_record(f, done).items() if k not in ("start", "end")})
+            if f["status"] == "dead":
+                s.update(status="cancelled", reason=f["reason"])
+                log.info("%s %s cancelled: %s", s["book"], fut, s["reason"])
+                continue
+            if cur is None:
+                continue
+            clo, chi = min(cur["low"], ltp), max(cur["high"], ltp)
+            s["last_check"] = {"time": now.strftime("%H:%M:%S"), "ltp": ltp, "candle_low": clo, "candle_high": chi,
+                               "chan_status": f["status"], "touches": f["touches"]}
+            if FC.entry(f, cur["open"], clo, chi, ltp):
+                self.flag_enter(now, s, ltp, {"candle_start": cur["ts"].strftime("%H:%M"), "candle_low": clo,
+                                              "candle_high": chi, "ltp": ltp})
+        for fut, f, done in newer:
+            self.add_setup(now, fut, f, done)
         self.save()
 
     def flag_enter(self, now, s, ltp, info):
@@ -641,7 +677,10 @@ class Books:
             if margin is not None and margin > self.cash(book):
                 reason = f"1 lot needs Rs {margin:,.0f} > free cash Rs {self.cash(book):,.0f}"
         exit_by = at(datetime.combine(next_trading_day(now.date()), config.NB_CLOSE, now.tzinfo), config.NB_CLOSE)
-        detail = (f"pole {s['pole_pct']:+.2f}%, flag {s['flag_low']}-{s['flag_high']}, midline {s['mid']}; "
+        chan = (f"15m channel {s.get('flag_n')} candles, upper {s['flag_high']} / midline {s['mid']} / lower "
+                f"{s['flag_low']}, {s.get('touches')} midline touches" if s.get("channel") else
+                f"flag {s['flag_low']}-{s['flag_high']}, midline {s['mid']}")
+        detail = (f"pole {s['pole_pct']:+.2f}%, {chan}; "
                   f"{info['candle_start']} 15m candle {'low' if side == 'LONG' else 'high'} so far "
                   f"{info['candle_low'] if side == 'LONG' else info['candle_high']}, LTP {ltp} "
                   f"{'above' if side == 'LONG' else 'below'} the midline")
@@ -653,6 +692,7 @@ class Books:
                           f"{detail} | 1 lot, margin Rs {margin:,.0f}", stop_fn=lambda e: flag_stop(
                               side, e, info["candle_low"], info["candle_high"], tick), exit_by=exit_by, ltp=ltp,
                           extra={"flag_high": s["flag_high"], "flag_low": s["flag_low"], "mid": s["mid"],
+                                 "channel": s.get("channel"), "flag_start": s.get("flag_start"),
                                  "trail_armed": None})
             if p:
                 s.update(status="entered", reason=f"entered {p['entry_time'][11:19]} @ {p['fut_entry']}")
@@ -664,7 +704,8 @@ class Books:
         res.setdefault("lots", 1)
         self.alert(now, book, fut, side, res.get("entry") or ltp, res.get("stop") or stop_ref, res, u, exit_by,
                    f"{detail}; stop {'low' if side == 'LONG' else 'high'} of the 15m candle "
-                   f"{'-' if side == 'LONG' else '+'} 1 tick (0.15-2%); stop to entry after a 5m close beyond the flag, "
+                   f"{'-' if side == 'LONG' else '+'} 1 tick (0.15-2%); stop to entry after a 5m close beyond the "
+                   f"{'channel' if s.get('channel') else 'flag'}, "
                    f"then hourly; exit 15:15 next trading day")
 
     def flag_trail5(self, now):
@@ -686,11 +727,15 @@ class Books:
                 continue
             et = datetime.fromisoformat(p["entry_time"])
             long_ = p["side"] == "LONG"
-            edge = p["flag_high"] if long_ else p["flag_low"]
             for r in df.itertuples():
                 ts = r.ts.to_pydatetime()
                 if ts + timedelta(minutes=5) <= et or ts + timedelta(minutes=5) > now:
                     continue
+                if p.get("channel") and p.get("flag_start"):
+                    lo, _, hi = FC.lines(p["channel"], chan_x(p["flag_start"], ts))
+                    edge = round(hi if long_ else lo, 2)
+                else:
+                    edge = p["flag_high"] if long_ else p["flag_low"]
                 c = float(r.close)
                 if (long_ and c > edge) or (not long_ and c < edge):
                     old = p["stop"]
@@ -698,8 +743,8 @@ class Books:
                     p["trail_armed"] = (ts + timedelta(minutes=5)).isoformat()
                     p["at_breakeven"] = True
                     self.save()
-                    self.notify(f"🛡 {T.short_name(p['future'])} [{book}] 5m close {c} beyond the flag "
-                                f"{'high' if long_ else 'low'} {edge}: stop {old} -> entry {p['stop']}. "
+                    self.notify(f"🛡 {T.short_name(p['future'])} [{book}] 5m close {c} beyond the "
+                                f"{('channel ' + ('upper' if long_ else 'lower') + ' line') if p.get('channel') else ('flag ' + ('high' if long_ else 'low'))} {edge}: stop {old} -> entry {p['stop']}. "
                                 f"From now on it follows each 1H candle's {'low' if long_ else 'high'}.")
                     break
 
