@@ -366,6 +366,21 @@ class FlagBooks(Base):
         self.nb.step(at(11, 29, 3))
         self.assertEqual((s["status"], s["reason"]), ("cancelled", "replaced by the 15m channel rule"))
 
+    def test_manual_close_request(self):
+        fut = "NSE:S5026DECFUT"
+        self.nb.book(N.BEAR)["positions"] = [{"spot": fut, "future": fut, "strategy": N.BEAR, "side": "SHORT",
+                                              "qty": 500, "lot": 500, "tick": 0.1, "fut_entry": 100.0, "stop": 101.0,
+                                              "initial_stop": 101.0, "stop_basis": "1%", "entry_time": at(10, 0).isoformat(),
+                                              "exit_by": None, "setup": "x", "margin": 1}]
+        self.bot.client.q[fut] = {"lp": 99.5}
+        self.bot.client.depths[fut] = {"bids": [(99.4, 5000)], "asks": [(99.5, 5000)]}
+        (config.DATA_DIR / "nsebooks_close.json").write_text('{"all": "MANUAL CLOSE (channel deploy)"}')
+        self.nb.last_check = 0
+        self.nb.tick(at(14, 20, 0))
+        self.assertEqual(self.nb.book(N.BEAR)["positions"], [])
+        self.assertEqual([(r["strategy"], r["reason"]) for r in self.trades()], [(N.BEAR, "MANUAL CLOSE (channel deploy)")])
+        self.assertFalse((config.DATA_DIR / "nsebooks_close.json").exists())
+
     def test_book_limits(self):
         bk = self.nb.book(N.BEAR)
         bk["positions"] = [{"spot": f"X{i}", "margin": 1} for i in range(3)]

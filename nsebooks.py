@@ -838,8 +838,13 @@ class Books:
             log.warning("nsebooks prices: %s", e)
             return
         self.push_prices(q)
+        req = self.close_requests()
         for book, p in open_:
             px = q.get(p["future"])
+            why = req.get(p["future"]) or req.get(T.short_name(p["future"])) or req.get("all")
+            if why and px:
+                self.close(book, p, why, px)
+                continue
             if px:
                 p["ltp"] = px
                 r0 = abs(p["fut_entry"] - p["initial_stop"])
@@ -855,6 +860,22 @@ class Books:
                 ends = datetime.fromisoformat(p["exit_by"])
                 self.close(book, p, "15:15 SQUARE-OFF" if ends.time() == config.NB_CLOSE else
                            f"TIME EXIT ({config.SNAP_HOLD_MIN} min)", px)
+
+    def close_requests(self):
+        """Manual closes (16 Dec 2026): data/nsebooks_close.json = {"<future, short name or 'all'>": "<exit reason>"},
+        written by hand. Read once at the next price check, then deleted; the named positions close there at market
+        through the normal exit (depth walk, charges, Telegram, trades.csv)."""
+        f = config.DATA_DIR / "nsebooks_close.json"
+        if not f.exists():
+            return {}
+        try:
+            req = json.loads(f.read_text())
+        except Exception as e:  # noqa: BLE001
+            log.warning("close request %s: %s", f, e)
+            req = {}
+        f.unlink(missing_ok=True)
+        log.info("manual close request: %s", req)
+        return {str(k): str(v) for k, v in req.items()} if isinstance(req, dict) else {}
 
     def push_prices(self, q):
         """The website's live P&L: these books' prices go into the bot's live_prices.json (merged with the four
