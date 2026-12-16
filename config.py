@@ -272,3 +272,37 @@ DATA_DIR.mkdir(exist_ok=True)
 
 # 16 Dec 2026: alert confidence score (confidence.py) - market direction band = this index vs the day's open
 CONF_DIRECTION_INDEX = "NSE:NIFTY50-INDEX"
+
+# ---------- Four NSE paper books (16 Dec 2026; nsebooks.py) ----------
+# Own Rs 2.5L each (data/nsebooks_state.json), paper fills on the live depth, honest charges (futures: the rates
+# above; SNAP-BACK cash MIS: EQ_*). Every signal also goes to the alerts. Rules: nsebooks.py docstring.
+NSEBOOKS_ENABLED = _bool("NSEBOOKS_ENABLED", True)
+NB_CAPITAL = 250000.0
+NB_CLOSE = time(15, 15)          # intraday books close here; the flag books close here on the next trading day
+NB_CHECK_S = 3                   # stops / time exits on the LTP every 3 s
+# BIG GAP SHORT (backtest scripts/stock_gapdown_short.py: 33 trades in 2 yrs, +4.9%/trade, 76% win, worst -2.1%)
+GAP_TIME = time(9, 20)
+GAP_LATEST = time(9, 25)         # a bot that reaches 09:20 later than this skips the day (logged)
+GAP_REL = -0.08                  # relative gap (vs the median F&O stock future) at or below -8%
+GAP_MAX = 2                      # at most 2 a day, the balance split equally
+GAP_STOP = 0.02                  # +2% above the fill
+# SNAP-BACK 3% (scripts/stock_snapback_spot.py / stock_snapback_account.py: ~1.2 trades/day, +0.09%/trade net)
+SNAP_SNAPSHOT_FROM = time(9, 25) # LTP snapshots of every F&O stock's cash listing at each 5m close from here...
+SNAP_ENTRY_TO = time(14, 15)     # ...to the last entry (the 14:10 signal enters at the 14:15 close)
+SNAP_FROM, SNAP_TO = time(9, 40), time(14, 10)
+SNAP_REL = 0.03                  # |15-min return - median| >= 3%
+SNAP_MIN_STOCKS = 100            # no check with fewer prices than this (the backtest's minimum)
+SNAP_MAX_OPEN = 2
+SNAP_STOP = 0.01
+SNAP_HOLD_MIN = 60
+SNAP_MIS_MARGIN = 0.20           # MIS (5x) margin shown for the cash positions (not used for sizing: value = 1x)
+# BULL / BEAR FLAG MIDLINE (untested variant of scripts/stock_flag_midentry.py)
+FLAG_POLE = 0.02
+FLAG_RETRACE = 0.5
+FLAG_WINDOW_MIN = 240
+FLAG_MAX_STOP, FLAG_MIN_STOP = 0.02, 0.0015
+FLAG_MAX_OPEN = 3
+FLAG_LAST_ENTRY = time(15, 0)
+FLAG_REFRESH_AT = (time(10, 15), time(11, 15), time(12, 15), time(13, 15), time(14, 15), time(15, 15), time(15, 30))
+FLAG_CHUNK = 8                   # futures per loop in the hourly refresh (about 3 s; the bot keeps running between)
+FLAG_CHECK_SECOND = 3            # the 14th-minute check runs 3 s into that minute

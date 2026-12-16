@@ -12,6 +12,7 @@ import alerts
 import config
 import spot_alerts
 import straddle
+import nsebooks
 import execution
 import strategy
 import fyers_client
@@ -89,6 +90,7 @@ class Bot:
     last_outcome_pass = 0.0
     spot = None
     straddle = None
+    nb = None
 
     def __init__(self):
         self.tg = Telegram()
@@ -129,9 +131,14 @@ class Bot:
         self.outcomes = alerts.Outcomes(
             config.DATA_DIR, lambda side, e, x, q, sym: (equity_charges if spot_alerts.is_spot(sym) else charges)(
                 side, e, x, q)["total_charges"],
-            lambda a: spot_alerts.qty_for_outcome(a, alert_qty), lambda a: alert_day_at(a, 15, 15))
+            lambda a: spot_alerts.qty_for_outcome(a, alert_qty),
+            # 16 Dec 2026: the nsebooks books' alerts end at their own exit time (60 min / 15:15 / next day 15:15)
+            lambda a: a["watch_until_ts"] if a.get("strategy") in nsebooks.BOOKS and a.get("watch_until_ts")
+            else alert_day_at(a, 15, 15))
         self.spot = spot_alerts.SpotScan(self) if config.ALERTS_ON_SPOT else None
         self.straddle = straddle.Straddle(self) if config.STRADDLE_ENABLED else None   # NIFTY STRADDLE (15 Dec 2026)
+        # 16 Dec 2026: BIG GAP SHORT, SNAP-BACK 3%, BULL / BEAR FLAG MIDLINE paper books (nsebooks.py)
+        self.nb = nsebooks.Books(self) if config.NSEBOOKS_ENABLED else None
         self.last_outcome_pass = 0.0
         self.open_label, self.open_at = "OPEN 5m", "09:19:30"
 
@@ -177,6 +184,8 @@ class Bot:
             self.trader.check_all()
         if self.straddle:
             self.straddle.monitor()            # leg stops every 3 s, also during long scans
+        if self.nb:
+            self.nb.tick()                     # stops / time exits, the 09:20 gap check, the 5m snapshots
         if self.alerts:
             self.alerts.flush()
             self.track_alerts()
@@ -319,6 +328,8 @@ class Bot:
                 self.tg.send(self.straddle.status_text())
             elif t == "/straddleresume" and self.straddle:
                 self.tg.send(self.straddle.resume())
+            elif t == "/books" and self.nb:
+                self.tg.send(self.nb.status_text())
             elif t.startswith("/alerts"):
                 self.tg.send(alerts.command(config.ALERTS_SETTINGS, t))
             elif t == "/status":
@@ -360,7 +371,7 @@ class Bot:
             elif t == "/exit":
                 self.trader.square_off("MANUAL EXIT")
             else:
-                self.tg.send("Commands: /status /summary /armed /pause /resume /exit /login /alerts [on|off|nse on|nse off] /straddle /straddleresume")
+                self.tg.send("Commands: /status /summary /armed /pause /resume /exit /login /alerts [on|off|nse on|nse off] /straddle /straddleresume /books")
         except Exception as e:
             self.tg.send(f"⚠️ {e}")
 
@@ -1038,6 +1049,8 @@ class Bot:
             self.spot.step(now)
         if self.straddle:
             self.straddle.step(now)
+        if self.nb:
+            self.nb.step(now)
 
         # 1-lot margins for the 09:19:30 ranking: after the evening refresh (tomorrow's opening ranges), or in the
         # morning before 09:19:15 for any range without a recent one
@@ -1083,7 +1096,8 @@ class Bot:
         if t >= config.MARKET_CLOSE and self.summary_sent != today:
             self.summary_sent = today
             self.tg.send(f"📊 Day summary {today}\n" + self.trader.report(day=today) +
-                         f"\n\n📈 Since {self.trader.state['books_since'][:10]}\n" + self.trader.report())
+                         f"\n\n📈 Since {self.trader.state['books_since'][:10]}\n" + self.trader.report()
+                         + (f"\n\nNew books (since {self.nb.st['since'][:10]})\n" + self.nb.report() if self.nb else ""))
 
 
 if __name__ == "__main__":
