@@ -18,6 +18,10 @@ SNAP-BACK 3% (cash intraday MIS, NSE:<SYM>-EQ; scripts/stock_snapback_spot.py)
   comes from the Fyers margin API; if the book's free margin (balance - margin of the open positions) can't cover it,
   the quantity is sized down to what it covers.
   Stop 1% from the fill (LTP); exit at the stop, 60 min after entry, or 15:15.
+  Trail (18 Dec 2026): 15m candles of the cash listing (09:15 grid), read 3 s after each close from Fyers history;
+  only candles that start after the entry count. LONG: a green candle (close > open) -> stop = max(stop, its low);
+  SHORT: a red candle (close < open) -> stop = min(stop, its high). Never loosens. A candle still missing 60 s after
+  its close: stop kept, logged. A trailed stop that is hit exits as "TRAIL STOP" (the first 1% stop: "STOP").
 BULL FLAG MIDLINE / BEAR FLAG MIDLINE (stock futures, 1 lot; since 16 Dec 2026 the 15m CHANNEL rule, flagchannel.py;
   trading-lab scripts/stock_flag_channel.py)
   Today's 15m candles of the future (09:15-based; pole and flag in the same session). Pole: >= 2% in 1-12 candles.
@@ -243,6 +247,7 @@ class Books:
         self.flag_found, self.flag_t0 = 0, time.time()
         self.last_check = 0.0
         self.in_tick = False
+        self.trail_try = {}             # (spot, candle start) -> last history call (SNAP-BACK trail)
 
     # ---------- state ----------
     def _load(self):
@@ -318,6 +323,7 @@ class Books:
             t = now.time()
             if config.MARKET_OPEN <= t <= config.MARKET_CLOSE:
                 self.monitor(now)
+                self.snap_trail15(now)
             if config.GAP_TIME <= t and self.st["gap"].get("status") == "waiting":
                 self.gap_check(now)
             self.snap_step(now)
@@ -477,8 +483,69 @@ class Books:
                  f"Rs {qty * ltp:,.0f} ({qty * ltp / bk['balance']:.2f}x the book), MIS margin Rs {margin:,.0f} ({mnote})")
         exit_by = min(now + timedelta(minutes=config.SNAP_HOLD_MIN), at(now, config.NB_CLOSE))
         p = self.open(SNAP, sym, sym, side, qty, 1, info.get("spot_tick") or 0.05, margin,
-                      setup, stop_pct=config.SNAP_STOP, exit_by=exit_by, ltp=ltp)
+                      setup, stop_pct=config.SNAP_STOP, exit_by=exit_by, ltp=ltp,
+                      extra={"trail_rule": "15m", "trail_last": None} if config.SNAP_TRAIL else None)
         sg.update(taken=bool(p), reason="" if p else "no depth", entry=p and p["fut_entry"])
+
+    def snap_trail15(self, now):
+        """18 Dec 2026: the SNAP-BACK 3% 15m candle trail. SNAP_TRAIL_DELAY_S after each 15m close (09:15 grid), for each
+        open position: every closed 15m candle of its cash listing that started after the entry and hasn't been used
+        yet moves the stop (snap_trail_candle). The candle that just closed missing from the history: retried every
+        SNAP_TRAIL_RETRY_S until SNAP_TRAIL_GIVEUP_S after the close, then the stop is kept and it is logged. The stop
+        and the last candle used ("trail_last") are in the state file, so a restart keeps them."""
+        pos = self.book(SNAP)["positions"]
+        if not pos or not config.SNAP_TRAIL:
+            return
+        tf = timedelta(minutes=15)
+        last = candle15_start(now) - tf                       # the newest closed 15m candle
+        if now < last + tf + timedelta(seconds=config.SNAP_TRAIL_DELAY_S):
+            return
+        for p in list(pos):
+            et = datetime.fromisoformat(p["entry_time"])
+            done = datetime.fromisoformat(p["trail_last"]) if p.get("trail_last") else None
+            if last <= et or (done is not None and last <= done):
+                continue                                      # the entry candle (or older), or already used
+            key = (p["spot"], last)
+            if time.time() - self.trail_try.get(key, 0) < config.SNAP_TRAIL_RETRY_S:
+                continue
+            self.trail_try = {k: v for k, v in self.trail_try.items() if k[1] >= last - tf}
+            self.trail_try[key] = time.time()
+            try:
+                rows = self.today_rows(p["spot"], 15, now)
+            except AuthError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                log.warning("SNAP-BACK trail %s: 15m history: %s", p["spot"], e)
+                rows = []
+            todo = [r for r in rows if et < r["ts"] <= last and (done is None or r["ts"] > done)]
+            if not any(r["ts"] == last for r in todo):
+                if now < last + tf + timedelta(seconds=config.SNAP_TRAIL_GIVEUP_S):
+                    continue                                  # not there yet: next try in SNAP_TRAIL_RETRY_S
+                log.warning("SNAP-BACK trail %s: the %s 15m candle is not available: stop %s kept",
+                            p["spot"], last.strftime("%H:%M"), p["stop"])
+            for r in todo:
+                self.snap_trail_candle(p, r)
+            p["trail_last"] = last.isoformat(timespec="seconds")
+            self.save()
+
+    def snap_trail_candle(self, p, c):
+        """One closed 15m candle: LONG + green -> stop = max(stop, low); SHORT + red -> stop = min(stop, high)."""
+        long_ = p["side"] == "LONG"
+        if long_ and c["close"] > c["open"]:
+            new = max(p["stop"], c["low"])
+        elif not long_ and c["close"] < c["open"]:
+            new = min(p["stop"], c["high"])
+        else:
+            return False
+        if new == p["stop"]:
+            return False
+        old, p["stop"] = p["stop"], new
+        p["trail_moves"] = (p.get("trail_moves") or 0) + 1
+        log.info("SNAP-BACK trail %s %s: 15m %s candle %s: stop %s -> %s", p["spot"], p["side"],
+                 c["ts"].strftime("%H:%M"), "low" if long_ else "high", old, new)
+        self.notify(f"📈 {T.short_name(p['spot'])} [{SNAP}] stop {old} -> {new} (15m {c['ts']:%H:%M} "
+                    f"{'green candle low' if long_ else 'red candle high'})")
+        return True
 
     def snap_margin(self, sym, qty, side, ltp):
         """(MIS margin in Rs, source) for qty shares: the Fyers margin API, else the 20% MIS estimate."""
@@ -819,7 +886,8 @@ class Books:
                     f"{'Cash MIS' if book == SNAP else 'Future'} {fut} {qty} {unit} @ {fill:.2f} "
                     f"(LTP {ltp}, bid {bid} / ask {ask}; {note})\n"
                     f"Stop {stop} ({p['stop_basis']}) | exit by {(exit_by or now):%d %b %H:%M}"
-                    + (" or at the stop" if book != SNAP else f" ({config.SNAP_HOLD_MIN} min) or at the stop") + "\n"
+                    + (" or at the stop" if book != SNAP else f" ({config.SNAP_HOLD_MIN} min) or at the stop"
+                       + ("; the stop trails each 15m candle" if p.get("trail_rule") == "15m" else "")) + "\n"
                     f"Margin ≈ Rs {p['margin']:,.0f} | {book} balance Rs {bk['balance']:,.0f}\n{setup}")
         log.info("ENTRY [%s] %s %s %s @ %s stop %s exit by %s", book, side, qty, fut, fill, stop, p["exit_by"])
         return p
@@ -856,8 +924,11 @@ class Books:
                                       round((px - p["fut_entry"]) * (1 if p["side"] == "LONG" else -1) / r0, 2))
             long_ = p["side"] == "LONG"
             if px and ((long_ and px <= p["stop"]) or (not long_ and px >= p["stop"])):
-                why = "STOP" if p["stop"] == p["initial_stop"] else "BREAKEVEN STOP" if p["stop"] == p["fut_entry"] \
-                    else "TRAIL STOP"
+                if book == SNAP:                              # 18 Dec 2026: the 15m trail (even at the entry price)
+                    why = "STOP" if p["stop"] == p["initial_stop"] else "TRAIL STOP"
+                else:
+                    why = "STOP" if p["stop"] == p["initial_stop"] else "BREAKEVEN STOP" if p["stop"] == p["fut_entry"] \
+                        else "TRAIL STOP"
                 self.close(book, p, why, px)
             elif p.get("exit_by") and now >= datetime.fromisoformat(p["exit_by"]):
                 ends = datetime.fromisoformat(p["exit_by"])

@@ -295,6 +295,12 @@ SNAP_MIN_STOCKS = 100            # no check with fewer prices than this (the bac
 SNAP_MAX_OPEN = 2
 SNAP_STOP = 0.01
 SNAP_HOLD_MIN = 60
+# 18 Dec 2026: 15m candle trail on the stock's cash listing (09:15 grid; only candles that start after the entry). At each
+# close: LONG + green candle -> stop = max(stop, its low); SHORT + red -> stop = min(stop, its high). Never loosens.
+SNAP_TRAIL = True
+SNAP_TRAIL_DELAY_S = 3           # read the candle this long after it closes (Fyers history)...
+SNAP_TRAIL_RETRY_S = 5           # ...retry this often while it is missing...
+SNAP_TRAIL_GIVEUP_S = 60         # ...and after this long past the close keep the stop and log it
 SNAP_LEVERAGE = 2.5              # 16 Dec 2026: position value = 2.5x the book balance (was 1x)...
 SNAP_MAX_EXPOSURE = 5.0          # ...2 open at most, so all open SNAP-BACK positions together never exceed 5x (MIS 5x)
 SNAP_MIS_MARGIN = 0.20           # fallback only: MIS margin as a share of the value when the Fyers margin lookup fails
